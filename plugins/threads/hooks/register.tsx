@@ -19,8 +19,10 @@ const expanded = atom({ plugin: 'threads', key: 'expanded' } as const, {} as Rec
 const focused = atom({ plugin: 'threads', key: 'focused' } as const, null as number | null)
 // The first card the docked list shows: the mod scrolls the list itself, so the rail stays put.
 const first = atom({ plugin: 'threads', key: 'first' } as const, 0)
-// The rail below the list: a spacer row and the row of y, n and Send.
+// The rail below the list: a rule, then the row of hints, y, n and Send.
 const RAIL = 2
+// The list's rows as last drawn, for the scroll hook (whose bodyRows may be the room, not what shows).
+let listRoom: number | null = null
 
 /** Rows a run of cards takes, as the pane draws them (row and rule; an open card's box and buttons). */
 function rowsOf(cards: readonly Card[], opened: Record<string, boolean>): number {
@@ -254,7 +256,7 @@ export const register: Register = on => {
     if (e.origin.kind !== 'person' || !b) return next(e)
     const cards = visible(b).cards
     const opened = await read($, expanded)
-    const room = e.bodyRows - RAIL
+    const room = listRoom ?? e.bodyRows - RAIL
     const top = Math.min(await read($, first), Math.max(0, cards.length - 1))
     if (!e.pointer && Math.abs(e.by) === 1) {
       const rows = cards.filter(isOpen).map(c => c.id)
@@ -287,12 +289,19 @@ export const register: Register = on => {
     }
     const here = await read($, focused)
     const width = Math.max(10, e.props.bodyColumns - 2)
-    // Docked, the tree is exactly the body's height: the list clips above a rail that never scrolls away.
+    // The tree is never taller than what shows (bodyRows is the room, which can be more than that),
+    // so the pane never scrolls: the list clips above a rail that stays on screen.
     const docked = e.props.placement !== 'inline'
-    const room = e.props.scroll.bodyRows - RAIL
-    const top = docked ? Math.min(await read($, first), Math.max(0, cards.length - 1)) : 0
+    const avail = Math.max(RAIL + 3, Math.min(e.props.scroll.bodyRows, e.viewport?.rows ?? Infinity))
+    const listNeeds = rowsOf(cards, opened) + (hidden > 0 ? 1 : 0) + (cards.length === 0 ? 1 : 0)
+    // Docked, it fills the pane, so the rail sits at the bottom; inline, it is as short as it can be.
+    const height = docked ? avail : Math.min(avail, listNeeds + RAIL)
+    const room = height - RAIL
+    listRoom = room
+    const top = Math.min(await read($, first), Math.max(0, cards.length - 1))
     const shown = cards.slice(top)
-    const below = docked && rowsOf(shown, opened) + (top > 0 ? 1 : 0) > room
+    const below = rowsOf(shown, opened) + (top > 0 ? 1 : 0) + (hidden > 0 ? 1 : 0) > room
+    const hint = e.props.isFocused ? '↑↓ move · ⏎ type · y/n answer' : 'click here for the keys'
     const waiting = await read($, pending)
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
     const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
@@ -311,7 +320,7 @@ export const register: Register = on => {
     }
     const target = here !== null && openIds.includes(here) ? here : null
     return (
-      <Box flexDirection="column" height={docked ? e.props.scroll.bodyRows : undefined}>
+      <Box flexDirection="column" height={height}>
         <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
         {top > 0 && <Text dimColor>↑ {top} above</Text>}
         {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
@@ -372,9 +381,12 @@ export const register: Register = on => {
         })}
         {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
         </Box>
-        {/* The rail: always on screen below the list, Send in its bottom right corner. */}
-        <Box flexShrink={0} height={docked ? RAIL : undefined} paddingTop={1} justifyContent="flex-end" columnGap={2}>
-          {below && <Text dimColor>↓ more</Text>}
+        {/* The rail: always drawn and on screen below the list, Send in its bottom right corner. */}
+        <Box flexShrink={0} height={RAIL} flexDirection="column">
+          <Text dimColor>{'━'.repeat(width)}</Text>
+          <Box columnGap={2}>
+          <Text dimColor>{below ? '↓ more · ' : ''}{hint}</Text>
+          <Box flexGrow={1} />
           {target !== null && !waiting && (
             <>
               <Button key="yes" hotkey="y" label={`yes T${target}`} onPress={() => quick(target, 'Yes')} />
@@ -391,6 +403,7 @@ export const register: Register = on => {
               <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
             </Box>
           )}
+          </Box>
         </Box>
       </Box>
     )

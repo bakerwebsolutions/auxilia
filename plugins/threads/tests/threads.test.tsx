@@ -408,3 +408,17 @@ test('in a short pane the list scrolls by cards under a rail that keeps Send in 
   expect(await ui.find({ type: 'Text', text: /above/ })).toBeUndefined()
   await ui.unmount()
 })
+
+test('the rail always draws, and fits what shows when bodyRows is more than that', async ($, on) => {
+  engine(on)
+  await start($)
+  for (let i = 1; i <= 7; i++) await $.turn.complete(answer(block(`+ Question ${i}`)))
+  // The room says 60 rows; the pane measured 10.
+  const ui = await $.ui.mount({ ...PANE, viewport: { columns: 60, rows: 10 }, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 60 } }, surface: 'terminal' } as any)
+  expect((await ui.find({ type: 'Text', text: /^━+$/ }))).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /click here for the keys/ }))?.text).toBe('↓ more · click here for the keys')
+  await ui.unmount()
+  const focusedUi = await $.ui.mount({ ...PANE, props: { ...PANE.props, isFocused: true }, surface: 'desktop' })
+  expect((await focusedUi.find({ type: 'Text', text: /move/ }))?.text).toBe('↑↓ move · ⏎ type · y/n answer')
+  await focusedUi.unmount()
+})
