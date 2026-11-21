@@ -17,6 +17,23 @@ const UNDO_MS = 5000
 const expanded = atom({ plugin: 'threads', key: 'expanded' } as const, {} as Record<string, boolean>)
 // The card whose row or controls hold the pane's focus ring, for the y and n keys.
 const focused = atom({ plugin: 'threads', key: 'focused' } as const, null as number | null)
+// The first card the docked list shows: the mod scrolls the list itself, so the rail stays put.
+const first = atom({ plugin: 'threads', key: 'first' } as const, 0)
+// The rail below the list: a spacer row and the row of y, n and Send.
+const RAIL = 2
+
+/** Rows a run of cards takes, as the pane draws them (row and rule; an open card's box and buttons). */
+function rowsOf(cards: readonly Card[], opened: Record<string, boolean>): number {
+  return cards.reduce((n, c) => n + (c.closedAt !== undefined ? 1 : !opened[c.id] ? 2 : 9 + (c.file ? 1 : 0)), 0)
+}
+
+/** The first card to show so that card `idx` is in a list of `room` rows, moving as little as possible. */
+function keepInView(cards: readonly Card[], opened: Record<string, boolean>, top: number, idx: number, room: number): number {
+  if (idx < top) return idx
+  let t = top
+  while (t < idx && rowsOf(cards.slice(t, idx + 1), opened) + (t > 0 ? 1 : 0) > room) t++
+  return t
+}
 
 const OPEN_TOOL = 'mcp__threads__open'
 const CLOSE_TOOL = 'mcp__threads__close'
@@ -230,15 +247,27 @@ export const register: Register = on => {
 
   // A docked pane's arrows scroll it. Up and Down instead step between rows, as in a list;
   // the wheel (it carries a pointer) and the page keys (more than a row) still scroll.
+  // The pane never scrolls (its tree is as tall as its body); the list scrolls by cards instead.
+  // Up and Down step between rows, keeping the row in view; the wheel and page keys move the list.
   on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    if (e.origin.kind !== 'person' || e.pointer || Math.abs(e.by) !== 1) return next(e)
     const b = await read($, board)
-    const rows = b ? visible(b).cards.filter(isOpen).map(c => c.id) : []
-    if (rows.length === 0) return next(e)
-    const at = rows.indexOf((await read($, focused)) ?? -1)
-    const to = rows[at === -1 ? 0 : Math.min(rows.length - 1, Math.max(0, at + e.by))]!
-    await update($, focused, () => to)
-    await $.ui.focus({ requestId: PANE, key: `row${to}` }).catch(() => undefined)
+    if (e.origin.kind !== 'person' || !b) return next(e)
+    const cards = visible(b).cards
+    const opened = await read($, expanded)
+    const room = e.bodyRows - RAIL
+    const top = Math.min(await read($, first), Math.max(0, cards.length - 1))
+    if (!e.pointer && Math.abs(e.by) === 1) {
+      const rows = cards.filter(isOpen).map(c => c.id)
+      if (rows.length === 0) return {}
+      const at = rows.indexOf((await read($, focused)) ?? -1)
+      const to = rows[at === -1 ? 0 : Math.min(rows.length - 1, Math.max(0, at + e.by))]!
+      await update($, focused, () => to)
+      await update($, first, () => keepInView(cards, opened, top, cards.findIndex(c => c.id === to), room))
+      await $.ui.focus({ requestId: PANE, key: `row${to}` }).catch(() => undefined)
+      return {}
+    }
+    const step = Math.sign(e.by) * Math.max(1, Math.round(Math.abs(e.by) / 3))
+    await update($, first, () => Math.min(Math.max(0, cards.length - 1), Math.max(0, top + step)))
     return {}
   })
 
@@ -258,6 +287,12 @@ export const register: Register = on => {
     }
     const here = await read($, focused)
     const width = Math.max(10, e.props.bodyColumns - 2)
+    // Docked, the tree is exactly the body's height: the list clips above a rail that never scrolls away.
+    const docked = e.props.placement !== 'inline'
+    const room = e.props.scroll.bodyRows - RAIL
+    const top = docked ? Math.min(await read($, first), Math.max(0, cards.length - 1)) : 0
+    const shown = cards.slice(top)
+    const below = docked && rowsOf(shown, opened) + (top > 0 ? 1 : 0) > room
     const waiting = await read($, pending)
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
     const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
@@ -276,9 +311,11 @@ export const register: Register = on => {
     }
     const target = here !== null && openIds.includes(here) ? here : null
     return (
-      <Box flexDirection="column" minHeight={e.props.placement === 'inline' ? undefined : e.props.scroll.bodyRows}>
+      <Box flexDirection="column" height={docked ? e.props.scroll.bodyRows : undefined}>
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
+        {top > 0 && <Text dimColor>↑ {top} above</Text>}
         {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
-        {cards.map(c => {
+        {shown.map(c => {
           const age = b.turn - c.openedAt
           const note = typed[c.id]?.trim()
           if (!isOpen(c))
@@ -334,9 +371,10 @@ export const register: Register = on => {
           )
         })}
         {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
-        {/* Sending sits in the pane's bottom right corner, out of the list's way. */}
-        <Box flexGrow={1} />
-        <Box justifyContent="flex-end" marginTop={1} columnGap={2}>
+        </Box>
+        {/* The rail: always on screen below the list, Send in its bottom right corner. */}
+        <Box flexShrink={0} height={docked ? RAIL : undefined} paddingTop={1} justifyContent="flex-end" columnGap={2}>
+          {below && <Text dimColor>↓ more</Text>}
           {target !== null && !waiting && (
             <>
               <Button key="yes" hotkey="y" label={`yes T${target}`} onPress={() => quick(target, 'Yes')} />

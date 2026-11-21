@@ -358,7 +358,10 @@ test('y and n answer the current row and step to the next; a separator follows e
   await ui.unmount()
 })
 
-test('Up and Down step between rows instead of scrolling; the wheel still scrolls', async ($, on) => {
+const scrollBy = ($: any, by: number, bodyRows: number, pointer?: object) =>
+  $.ui.scroll({ component: 'Pane', requestId: 'threads', by, offset: 0, bodyRows, contentRows: bodyRows, origin: { kind: 'person' }, ...(pointer ? { pointer } : {}) })
+
+test('Up and Down step between rows; the pane itself never scrolls', async ($, on) => {
   engine(on)
   let scrolled = 0
   on('ui.scroll', () => {
@@ -368,20 +371,40 @@ test('Up and Down step between rows instead of scrolling; the wheel still scroll
   await start($)
   await $.turn.complete(answer(block('+ First?', '+ Second?', '+ Third?')))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  const key = (by: number, pointer?: object) =>
-    $.ui.scroll({ component: 'Pane', requestId: 'threads', by, offset: 0, bodyRows: 40, contentRows: 60, origin: { kind: 'person' }, ...(pointer ? { pointer } : {}) } as any)
   // Newest first: T3, T2, T1. Down from nothing lands on the first row.
-  await key(1)
+  await scrollBy($, 1, 40)
   expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T3')
-  await key(1)
-  await key(1)
-  await key(1)
+  for (let i = 0; i < 3; i++) await scrollBy($, 1, 40)
   expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T1')
-  await key(-1)
+  await scrollBy($, -1, 40)
   expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T2')
+  await scrollBy($, 1, 40, { row: 3, column: 4 })
+  await scrollBy($, 40, 40)
   expect(scrolled).toBe(0)
-  await key(1, { row: 3, column: 4 })
-  await key(40)
-  expect(scrolled).toBe(2)
+  await ui.unmount()
+})
+
+test('in a short pane the list scrolls by cards under a rail that keeps Send in view', async ($, on) => {
+  engine(on)
+  await start($)
+  for (let i = 1; i <= 7; i++) await $.turn.complete(answer(block(`+ Question ${i}`)))
+  const SHORT = { ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 8 } } }
+  const ui = await $.ui.mount({ ...SHORT, surface: 'terminal' })
+  // 8 rows: 2 for the rail, 6 for the list, 3 cards of a row and a rule.
+  expect(await ui.find({ type: 'Text', text: /↓ more/ })).toBeDefined()
+  await ui.press({ key: 'row7' })
+  await ui.input({ key: 'ans7', text: 'yes', kind: 'change' })
+  await ui.press({ key: 'row7' })
+  // Down to T1, the seventh row: the list moves, the rail stays.
+  for (let i = 0; i < 7; i++) await scrollBy($, 1, 8)
+  expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T1')
+  expect((await ui.find({ type: 'Text', text: /above/ }))?.text).toMatch(/↑ \d+ above/)
+  expect(await ui.find({ type: 'Button', key: 'row1' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'row7' })).toBeUndefined()
+  expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 1 answer')
+  // The wheel moves the list back up a card at a time.
+  for (let i = 0; i < 10; i++) await scrollBy($, -1, 8, { row: 1, column: 1 })
+  expect(await ui.find({ type: 'Button', key: 'row7' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /above/ })).toBeUndefined()
   await ui.unmount()
 })
