@@ -13,53 +13,21 @@ const drafts = atom({ plugin: 'threads', key: 'drafts' } as const, {} as Record<
 // A message waiting out its undo window before it is sent as the person.
 const pending = atom({ plugin: 'threads', key: 'pending' } as const, null as Pending | null)
 const UNDO_MS = 5000
-// Cards shown with their box and buttons; every other card is one line, to browse.
-const expanded = atom({ plugin: 'threads', key: 'expanded' } as const, {} as Record<string, boolean>)
-// The card whose row or controls hold the pane's focus ring, for the y and n keys.
-const focused = atom({ plugin: 'threads', key: 'focused' } as const, null as number | null)
-// The first card the docked list shows: the mod scrolls the list itself, so the rail stays put.
-const first = atom({ plugin: 'threads', key: 'first' } as const, 0)
-// The rail below the list: a rule, then the row of hints, y, n and Send.
-const RAIL = 2
-// The list's rows and columns as last drawn, for the scroll hook (whose bodyRows may be the room, not what shows).
-let listRoom: number | null = null
-let listCols = 60
+// The page the pager shows: a card's id, or 0 for Submit; null, the first open card.
+const page = atom({ plugin: 'threads', key: 'page' } as const, null as number | null)
+const SUBMIT = 0
 
-/** What a card's height depends on: which cards are open, what is typed in them, the pane's width. */
-type Layout = { opened: Record<string, boolean>; typed: Record<string, string>; cols: number; room: number }
-
-// The answer box grows with its text, from 2 lines to 12; past that the text scrolls inside it.
+// The answer box, in a pane drawn inline (no fixed height): it grows with its text, 2 lines to 12.
 const BOX_MIN = 2
 const BOX_MAX = 12
+
+/** Lines `text` wraps to in `w` cells. */
+const linesOf = (text: string, w: number) => text.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / Math.max(1, w))), 0)
 
 /** Lines the answer box takes for `text` in a pane `cols` wide: its wrapped lines and a spare one for the cursor. */
 export function boxRows(text: string, cols: number, cap = BOX_MAX): number {
   // The field's width: the pane less the box's border and padding, and the Enter hint beside it while focused.
-  const w = Math.max(8, cols - 4 - 10)
-  const lines = text.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / w)), 0)
-  return Math.min(cap, BOX_MAX, Math.max(BOX_MIN, lines + 1))
-}
-
-/** Rows a run of cards takes, as the pane draws them (row and rule; an open card's box and buttons). */
-/** The answer box's lines for card `c`: grown to its text, but never so tall the card's buttons leave the list. */
-function cardBox(c: Card, l: Layout): number {
-  // Less one row for the "↑ N above" line that shows once the list has scrolled to it.
-  return boxRows(l.typed[c.id] ?? '', l.cols, Math.max(BOX_MIN, l.room - CARD_FRAME - (c.file ? 1 : 0) - 1))
-}
-// An open card's rows besides its box's lines: its row, the box's border and a row above and below, buttons, rule.
-const CARD_FRAME = 1 + 4 + 1 + 2
-
-function rowsOf(cards: readonly Card[], l: Layout): number {
-  const open = (c: Card) => CARD_FRAME + (c.file ? 1 : 0) + cardBox(c, l)
-  return cards.reduce((n, c) => n + (c.closedAt !== undefined ? 1 : !l.opened[c.id] ? 2 : open(c)), 0)
-}
-
-/** The first card to show so that card `idx` is in a list of `room` rows, moving as little as possible. */
-function keepInView(cards: readonly Card[], l: Layout, top: number, idx: number, room: number): number {
-  if (idx < top) return idx
-  let t = top
-  while (t < idx && rowsOf(cards.slice(t, idx + 1), l) + (t > 0 ? 1 : 0) > room) t++
-  return t
+  return Math.min(cap, BOX_MAX, Math.max(BOX_MIN, linesOf(text, cols - 4 - 10) + 1))
 }
 
 const OPEN_TOOL = 'mcp__threads__open'
@@ -69,7 +37,7 @@ const TOOLS: ToolSpec[] = [
   {
     name: 'open',
     description: 'Open a thread: a side question worth coming back to, phrased as the next question to ask. Same as a `+` line in a threads block; use one or the other. Answers with its id.',
-    inputSchema: { type: 'object', properties: { title: { type: 'string' }, file: { type: 'string', description: 'A file the thread lives in, if any' } }, required: ['title'] },
+    inputSchema: { type: 'object', properties: { title: { type: 'string' }, file: { type: 'string', description: 'A file the thread lives in, if any' }, rec: { type: 'string', description: 'Your recommended answer, in one line' } }, required: ['title'] },
   },
   {
     name: 'close',
@@ -84,7 +52,7 @@ const SECTION = {
   scope: 'session',
   text: [
     'Open threads: when a turn opens a side question worth coming back to, or settles one already open, end the reply with a fenced ```threads block of changes only, one per line:',
-    '`+ <the thread, phrased as the next question to ask> | <optional file path>` to open one, `- T<n>` to close one.',
+    '`+ <the thread, phrased as the next question to ask> | <optional file path> | rec: <your recommended answer, one line>` to open one, `- T<n>` to close one, `= T<n> <recommended answer>` to suggest one for an open thread that has none.',
     'Never repeat the whole list; ids are assigned for you and show up in prompts as T<n> (<text>). The mcp__threads__open and mcp__threads__close tools do the same.',
   ].join('\n'),
 } as const
@@ -112,7 +80,17 @@ export function openNote(cards: readonly Card[]): string | null {
   return `Open threads (close one with \`- T<n>\` in a threads block): ${open.map(c => `T${c.id} = ${label(c)}`).join('; ')}`
 }
 
-type Delta = { add: { title: string; file?: string } } | { close: number }
+type Delta = { add: { title: string; file?: string; rec?: string } } | { close: number } | { rec: { id: number; text: string } }
+
+/** `<title> | <file> | rec: <answer>`, the file and the rec each optional; null without a title. */
+export function parseAdd(text: string): { title: string; file?: string; rec?: string } | null {
+  const [title = '', ...rest] = text.split('|').map(p => p.trim())
+  if (!title) return null
+  const at = rest.findIndex(p => /^rec:/i.test(p))
+  const rec = at === -1 ? '' : rest.slice(at).join(' | ').replace(/^rec:\s*/i, '').trim()
+  const file = (at === -1 ? rest : rest.slice(0, at)).find(p => p)
+  return { title, ...(file ? { file } : {}), ...(rec ? { rec } : {}) }
+}
 
 /** The deltas of every ```threads block in `text`; a block with any malformed line is ignored whole. */
 export function parseDeltas(text: string): Delta[] {
@@ -121,11 +99,16 @@ export function parseDeltas(text: string): Delta[] {
     const block: Delta[] = []
     const ok = body.split('\n').every(raw => {
       const line = raw.trim()
-      const add = /^\+\s*([^|]+?)\s*(?:\|\s*(\S.*?)\s*)?$/.exec(line)
+      if (line === '') return true
+      const add = /^\+\s*(.+)$/.exec(line)
+      const parsed = add?.[1] ? parseAdd(add[1]) : null
       const close = /^-\s*T(\d+)$/i.exec(line)
-      if (add?.[1]) block.push({ add: { title: add[1], ...(add[2] ? { file: add[2] } : {}) } })
+      const rec = /^=\s*T(\d+)\s*:?\s+(\S.*)$/i.exec(line)
+      if (parsed) block.push({ add: parsed })
       else if (close?.[1]) block.push({ close: Number(close[1]) })
-      return line === '' || add !== null || close !== null
+      else if (rec?.[1] && rec[2]) block.push({ rec: { id: Number(rec[1]), text: rec[2].trim() } })
+      else return false
+      return true
     })
     if (ok) out.push(...block)
   }
@@ -153,9 +136,9 @@ export function visible(b: Board): { cards: Card[]; hidden: number } {
   return { cards: all.slice(0, CAP), hidden: Math.max(0, all.length - CAP) }
 }
 
-function addCard(b: Board, title: string, file?: string): Board {
+function addCard(b: Board, title: string, file?: string, rec?: string): Board {
   const id = Math.max(0, ...b.cards.map(c => c.id)) + 1
-  return { ...b, cards: [...b.cards, { id, title, ...(file ? { file } : {}), openedAt: b.turn }] }
+  return { ...b, cards: [...b.cards, { id, title, ...(file ? { file } : {}), ...(rec ? { rec } : {}), openedAt: b.turn }] }
 }
 
 const patch = (b: Board, id: number, fn: (c: Card) => Card): Board => ({
@@ -192,6 +175,18 @@ async function queueSend($: EngineInterface, text: string, what: string, cardIds
 /** One shell word, single-quoted. */
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 
+/** The pager's pages in order: the cards shown, then Submit. */
+const pages = (b: Board) => [...visible(b).cards.map(c => c.id), SUBMIT]
+
+/** The page to show: the one chosen while it still exists, else the first card (or Submit). */
+const current = (order: readonly number[], chosen: number | null) => (chosen !== null && order.includes(chosen) ? chosen : order[0]!)
+
+/** Turn to page `id`, the keys on its tab (or on Send), so the digits and y/n work straight away. */
+async function go($: EngineInterface, id: number) {
+  await update($, page, () => id)
+  await $.ui.focus({ requestId: PANE, key: id === SUBMIT ? 'send' : `tab${id}` }).catch(() => undefined)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 't', description: 'Threads: /t <text> adds a card, /t alone opens the pane', argumentHint: '[thread | file]' })
@@ -208,9 +203,9 @@ export const register: Register = on => {
   // Answered here, ahead of the permission check: no prompt for either. A change made
   // mid-turn dates to the turn's end, as the block's do.
   on('tool.call', { tool: OPEN_TOOL }, async ($, e) => {
-    const { title, file } = e as unknown as { title?: string; file?: string }
+    const { title, file, rec } = e as unknown as { title?: string; file?: string; rec?: string }
     if (!title?.trim()) return { result: 'No title given; nothing opened.' }
-    const b = await save($, old => ({ ...addCard({ ...old, turn: old.turn + 1 }, title.trim(), file?.trim() || undefined), turn: old.turn }))
+    const b = await save($, old => ({ ...addCard({ ...old, turn: old.turn + 1 }, title.trim(), file?.trim() || undefined, rec?.trim() || undefined), turn: old.turn }))
     return { result: `Opened T${b?.cards.at(-1)?.id}.` }
   })
 
@@ -233,8 +228,9 @@ export const register: Register = on => {
       await $.ui.open({ id: PANE, title: 'Threads', focus: true })
       return { text: 'Threads pane opened.' }
     }
-    const [title = '', file] = text.split('|').map(s => s.trim())
-    const b = await save($, old => addCard(old, title, file || undefined))
+    const add = parseAdd(text)
+    if (!add) return { text: 'No thread given.' }
+    const b = await save($, old => addCard(old, add.title, add.file, add.rec))
     const card = b?.cards.at(-1)
     return { text: card ? `Thread T${card.id} added: ${label(card)}` : 'No board yet.' }
   })
@@ -246,7 +242,8 @@ export const register: Register = on => {
       // A card closed last turn has had its one turn struck through: drop it.
       let nb: Board = { ...old, turn: old.turn + 1, cards: old.cards.filter(c => isOpen(c) || c.closedAt! > old.turn) }
       for (const d of deltas) {
-        if ('add' in d) nb = addCard(nb, d.add.title, d.add.file)
+        if ('add' in d) nb = addCard(nb, d.add.title, d.add.file, d.add.rec)
+        else if ('rec' in d) nb = patch(nb, d.rec.id, c => ({ ...c, rec: d.rec.text }))
         else nb = patch(nb, d.close, c => (isOpen(c) ? { ...c, closedAt: nb.turn } : c))
       }
       return nb
@@ -264,38 +261,17 @@ export const register: Register = on => {
     return next({ ...e, text, ...(notes.length ? { context: [...(e.context ?? []), ...notes] } : {}) })
   }).catch(($, e, next) => next(e)) // never hold a prompt back over a card lookup
 
-  // Follow the ring: `row3`, `ans3`, `fork3`... all mean card 3; any other element, none.
-  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    const r = await next(e)
-    const id = /^(?:row|ans|fork|handoff|promote)(\d+)$/.exec(e.element ?? '')?.[1]
-    await update($, focused, () => (id ? Number(id) : null))
-    return r
-  })
 
-  // A docked pane's arrows scroll it. Up and Down instead step between rows, as in a list;
-  // the wheel (it carries a pointer) and the page keys (more than a row) still scroll.
-  // The pane never scrolls (its tree is as tall as its body); the list scrolls by cards instead.
-  // Up and Down step between rows, keeping the row in view; the wheel and page keys move the list.
+  // Up and Down, where the engine sends them, step between pages; nothing else scrolls the pane,
+  // whose tree is as tall as its body.
   on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     const b = await read($, board)
     if (e.origin.kind !== 'person' || !b) return next(e)
-    const cards = visible(b).cards
-    const opened = await read($, expanded)
-    const room = listRoom ?? e.bodyRows - RAIL
-    const top = Math.min(await read($, first), Math.max(0, cards.length - 1))
     if (!e.pointer && Math.abs(e.by) === 1) {
-      const rows = cards.filter(isOpen).map(c => c.id)
-      if (rows.length === 0) return {}
-      const at = rows.indexOf((await read($, focused)) ?? -1)
-      const to = rows[at === -1 ? 0 : Math.min(rows.length - 1, Math.max(0, at + e.by))]!
-      await update($, focused, () => to)
-      const layout = { opened, typed: await read($, drafts), cols: listCols, room }
-      await update($, first, () => keepInView(cards, layout, top, cards.findIndex(c => c.id === to), room))
-      await $.ui.focus({ requestId: PANE, key: `row${to}` }).catch(() => undefined)
-      return {}
+      const order = pages(b)
+      const at = order.indexOf(current(order, await read($, page)))
+      await go($, order[Math.min(order.length - 1, Math.max(0, at + e.by))]!)
     }
-    const step = Math.sign(e.by) * Math.max(1, Math.round(Math.abs(e.by) / 3))
-    await update($, first, () => Math.min(Math.max(0, cards.length - 1), Math.max(0, top + step)))
     return {}
   })
 
@@ -305,143 +281,143 @@ export const register: Register = on => {
     if (!b) return <Text dimColor>Loading…</Text>
     const { cards, hidden } = visible(b)
     const typed = await read($, drafts)
-    const opened = await read($, expanded)
-    // Enter (or a click) on a collapsed row opens it with the cursor in its box; on an open one, closes it.
-    const toggle = async (id: number) => {
-      const isOpening = !opened[id]
-      await update($, expanded, x => ({ ...x, [id]: isOpening }))
-      await update($, focused, () => id)
-      // Scroll just enough that the whole open card, box and buttons, shows above the rail.
-      if (isOpening) await update($, first, () => keepInView(cards, { ...layout, opened: { ...opened, [id]: true } }, top, cards.findIndex(c => c.id === id), room))
-      if (isOpening) await $.ui.focus({ requestId: PANE, key: `ans${id}` }).catch(() => undefined)
-    }
-    const here = await read($, focused)
-    const width = Math.max(10, e.props.bodyColumns - 2)
-    // The tree is never taller than what shows (bodyRows is the room, which can be more than that),
-    // so the pane never scrolls: the list clips above a rail that stays on screen.
-    const docked = e.props.placement !== 'inline'
-    const avail = Math.max(RAIL + 3, Math.min(e.props.scroll.bodyRows, e.viewport?.rows ?? Infinity))
-    listCols = e.props.bodyColumns
-    const layout: Layout = { opened, typed, cols: e.props.bodyColumns, room: Number.MAX_SAFE_INTEGER }
-    const listNeeds = rowsOf(cards, layout) + (hidden > 0 ? 1 : 0) + (cards.length === 0 ? 1 : 0)
-    // Docked, it fills the pane, so the rail sits at the bottom; inline, it is as short as it can be.
-    const height = docked ? avail : Math.min(avail, listNeeds + RAIL)
-    const room = height - RAIL
-    layout.room = room
-    listRoom = room
-    const top = Math.min(await read($, first), Math.max(0, cards.length - 1))
-    const shown = cards.slice(top)
-    const below = rowsOf(shown, layout) + (top > 0 ? 1 : 0) + (hidden > 0 ? 1 : 0) > room
-    const hint = e.props.isFocused ? '↑↓ move · ⏎ type · y/n answer' : 'click here for the keys'
+    const order = pages(b)
+    const here = current(order, await read($, page))
     const waiting = await read($, pending)
+    const cols = e.props.bodyColumns
+    const width = Math.max(10, cols - 2)
+    // Docked, the page fills the pane and the box takes the room left; inline, it is as short as it can be.
+    const docked = e.props.placement !== 'inline'
+    const avail = Math.max(12, Math.min(e.props.scroll.bodyRows, e.viewport?.rows ?? Infinity))
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
-    // As the box grows with the text, keep the whole card (its buttons too) above the rail.
-    const setDraft = async (id: number, text: string) => {
-      const next = await update($, drafts, d => ({ ...d, [id]: text }))
-      const idx = cards.findIndex(c => c.id === id)
-      if (idx >= 0) await update($, first, t => keepInView(cards, { ...layout, typed: next }, Math.min(t, idx), idx, room))
-    }
     const ref = (c: Card) => `T${c.id} (${c.title}${c.file ? `, file ${c.file}` : ''})`
-    // Only the cards with text go, in one message; the rest stay as they are, and every card stays open.
-    const send = () =>
-      queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
-        `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
-    // y / n on a focused row: answer it and step to the next open row, to be sent with the rest.
-    const openIds = cards.filter(isOpen).map(c => c.id)
-    const quick = async (id: number, text: string) => {
+    const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
+    // The page after `id`: the next card, then Submit.
+    const after = (id: number) => order[Math.min(order.length - 1, order.indexOf(id) + 1)]!
+    const answerAndGo = async (id: number, text: string) => {
       await setDraft(id, text)
-      const after = openIds[openIds.indexOf(id) + 1]
-      await update($, focused, () => after ?? id)
-      if (after !== undefined) await $.ui.focus({ requestId: PANE, key: `row${after}` }).catch(() => undefined)
+      await go($, after(id))
     }
-    const target = here !== null && openIds.includes(here) ? here : null
-    return (
-      <Box flexDirection="column" height={height}>
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">
-        {top > 0 && <Text dimColor>↑ {top} above</Text>}
-        {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
-        {shown.map(c => {
-          const age = b.turn - c.openedAt
-          const note = typed[c.id]?.trim()
-          if (!isOpen(c))
-            return (
-              <Box key={`c${c.id}`} flexShrink={0}>
-                <Text dimColor strikethrough>T{c.id} {c.title} </Text>
-                <Button key={`undo${c.id}`} label="undo" onPress={() => save($, old => patch(old, c.id, ({ closedAt, ...rest }) => rest))} />
-              </Box>
-            )
-          const isOpenHere = opened[c.id] === true
-          // The whole line is the toggle; ✎ marks a card holding an answer not yet sent.
-          const row = (
-            <Button key={`row${c.id}`} plain onPress={() => toggle(c.id)}>
-              {isOpenHere ? '▾' : '▸'} <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}{note ? ' ✎' : ''}</Text>
-            </Button>
-          )
-          const rule = <Text dimColor>{'─'.repeat(width)}</Text>
-          if (!isOpenHere)
-            return (
-              <Box key={`c${c.id}`} flexDirection="column" flexShrink={0}>
-                {row}
-                {rule}
-              </Box>
-            )
-          return (
-            <Box key={`c${c.id}`} flexDirection="column" flexShrink={0}>
-              {row}
-              {c.file && <Text dimColor>  {c.file}</Text>}
-              {/* A bordered box, so the field reads as one to click and type in, not as text. */}
-              <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1} flexShrink={0}>
-                <Input key={`ans${c.id}`} rows={cardBox(c, layout)} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
-              </Box>
-              <Box columnGap={2}>
-                {/* Peel it off: a new session forked from this one, opening on the thread. Nothing runs here. */}
-                <Button key={`fork${c.id}`} label="Fork" onPress={async press => {
-                  const first = `Pick up open thread ${ref(c)} from where we left it.${note ? ` ${note}` : ''}`
-                  const copied = await $.ui.copy({ text: `claude --resume ${await $.session.id()} --fork-session ${shq(first)}`, surface: press.surface })
-                  $.ui.toast(copied.isCopied ? `Fork command for T${c.id} copied: paste it in a new terminal` : `Couldn't copy the fork command (${copied.reason})`)
-                }} />
-                {/* Written only when pressed, by the session that has the context, through the handoff skill. */}
-                <Button key={`handoff${c.id}`} label="Handoff" onPress={() =>
-                  queueSend($, `Use the handoff skill to write a handoff for just open thread ${ref(c)}, so a fresh session can pick it up cold, and copy it to the clipboard.${note ? ` My note on it: ${note}` : ''}`,
-                    `a handoff for T${c.id}`, note ? [c.id] : [])} />
-                {!c.file && (
-                  <Button key={`promote${c.id}`} label="Promote" onPress={async () => {
-                    await $.prompt.fill({ text: `Use the ideas skill to record this thread as an open question in docs/ideas/${slug(c.title)}.md: ${c.title}`, mode: 'insert' })
-                    await save($, old => patch(old, c.id, x => ({ ...x, closedAt: old.turn })))
-                  }} />
-                )}
-              </Box>
-              <Box marginTop={1}>{rule}</Box>
-            </Box>
-          )
-        })}
+
+    // The strip: a tab per card (its digit jumps to it, ✎ once answered), then Submit.
+    const strip = (
+      <Box columnGap={1} flexWrap="wrap" flexShrink={0}>
+        {cards.map((c, i) => (
+          <Button key={`tab${c.id}`} plain hotkey={String(i + 1)} dimColor={c.id !== here} onPress={() => (c.id === here && isOpen(c) ? $.ui.focus({ requestId: PANE, key: `ans${c.id}` }).catch(() => undefined) : go($, c.id))}>
+            <Text weight={c.id === here ? 'bold' : 'regular'} inverse={c.id === here} strikethrough={!isOpen(c)}>T{c.id}{typed[c.id]?.trim() ? '✎' : ''}</Text>
+          </Button>
+        ))}
+        <Button key="tab-submit" plain hotkey="s" dimColor={here !== SUBMIT} onPress={() => go($, SUBMIT)}>
+          <Text weight={here === SUBMIT ? 'bold' : 'regular'} inverse={here === SUBMIT}>Submit{answered.length ? ` (${answered.length})` : ''}</Text>
+        </Button>
         {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
-        </Box>
-        {/* The rail: always drawn and on screen below the list, Send in its bottom right corner. */}
-        <Box flexShrink={0} height={RAIL} flexDirection="column">
-          <Text dimColor>{'━'.repeat(width)}</Text>
-          <Box columnGap={2}>
-          <Text dimColor>{below ? '↓ more · ' : ''}{hint}</Text>
-          <Box flexGrow={1} />
-          {target !== null && !waiting && (
-            <>
-              <Button key="yes" hotkey="y" label={`yes T${target}`} onPress={() => quick(target, 'Yes')} />
-              <Button key="no" hotkey="n" label={`no T${target}`} onPress={() => quick(target, 'No')} />
-            </>
-          )}
-          {waiting ? (
-            <Box columnGap={2}>
-              <Text>Sending {waiting.what}…</Text>
-              <Button key="undo-send" variant="primary" label="Undo" onPress={() => update($, pending, () => null)} />
-            </Box>
-          ) : answered.length > 0 && (
-            <Box>
-              <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
-            </Box>
-          )}
-          </Box>
-        </Box>
       </Box>
+    )
+    const stripLines = Math.max(1, Math.ceil((cards.length * 7 + 14) / Math.max(1, cols)))
+    const rule = <Text dimColor>{'─'.repeat(width)}</Text>
+    const footer = waiting ? (
+      <Box columnGap={2} flexShrink={0}>
+        <Text>Sending {waiting.what}…</Text>
+        <Button key="undo-send" variant="primary" label="Undo" onPress={() => update($, pending, () => null)} />
+      </Box>
+    ) : (
+      <Text dimColor>{e.props.isFocused ? `1–${Math.max(1, cards.length)} thread · s submit · ⏎ on a tab: type` : 'click here for the keys'}</Text>
+    )
+    const frame = (body: unknown) => (
+      <Box flexDirection="column" {...(docked ? { height: avail } : {})}>
+        {strip}
+        {rule}
+        <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">{body as never}</Box>
+        {footer}
+      </Box>
+    )
+
+    if (here === SUBMIT) {
+      const open = cards.filter(isOpen)
+      const bare = open.filter(c => !c.rec)
+      const send = () =>
+        queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
+          `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
+      return frame(
+        <Box flexDirection="column">
+          {open.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
+          {answered.map(c => (
+            <Box key={`sum${c.id}`} flexDirection="column" flexShrink={0} marginBottom={1}>
+              <Text><Text bold>T{c.id}</Text> {c.title}</Text>
+              <Text>  → {typed[c.id]!.trim()}</Text>
+            </Box>
+          ))}
+          {open.length > 0 && answered.length < open.length && (
+            <Text dimColor>{open.length - answered.length} not answered: {answered.length ? 'they stay open.' : 'type into a thread, or press y or n on it.'}</Text>
+          )}
+          <Box columnGap={2} marginTop={1} flexShrink={0}>
+            {answered.length > 0 && !waiting && (
+              <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
+            )}
+            {/* Only threads opened before suggestions existed lack one: ask the session that has the context, once. */}
+            {bare.length > 0 && !waiting && (
+              <Button key="suggest" label={`Ask Claude to suggest answers (${bare.length})`} onPress={() =>
+                queueSend($, `For each of these open threads, suggest the answer you'd recommend, as a \`= T<n> <recommended answer>\` line in a threads block at the end of your reply: ${bare.map(ref).join('; ')}`,
+                  `a request for ${bare.length} suggestion${bare.length === 1 ? '' : 's'}`, [])} />
+            )}
+          </Box>
+        </Box>,
+      )
+    }
+
+    const c = cards.find(x => x.id === here)!
+    const age = b.turn - c.openedAt
+    const note = typed[c.id]?.trim()
+    if (!isOpen(c))
+      return frame(
+        <Box flexDirection="column">
+          <Text dimColor strikethrough>T{c.id} {c.title}</Text>
+          <Text dimColor>Claude closed this thread.</Text>
+          <Box marginTop={1}>
+            <Button key={`undo${c.id}`} label="Undo" onPress={() => save($, old => patch(old, c.id, ({ closedAt, ...rest }) => rest))} />
+          </Box>
+        </Box>,
+      )
+    const recLines = c.rec ? linesOf(`Suggested: ${c.rec}  u: use it`, width) : 0
+    // strip, rule, title, age line, suggestion, the box's margin and border, actions and its margin, footer.
+    const used = stripLines + 1 + linesOf(`T${c.id} ${c.title}`, width) + 1 + recLines + 3 + 2 + 1
+    const rows = docked ? Math.max(BOX_MIN, avail - used) : boxRows(typed[c.id] ?? '', cols)
+    return frame(
+      <Box flexDirection="column">
+        <Text><Text bold>T{c.id}</Text> {c.title}</Text>
+        <Text dimColor>{age <= 0 ? 'opened now' : `opened ${age} turn${age === 1 ? '' : 's'} ago`}{c.file ? ` · ${c.file}` : ''}</Text>
+        {!!c.rec && (
+          <Box columnGap={2} flexShrink={0}>
+            <Text><Text dimColor>Suggested:</Text> {c.rec}</Text>
+            <Button key={`use${c.id}`} plain hotkey="u" label="use it" onPress={() => answerAndGo(c.id, c.rec!)} />
+          </Box>
+        )}
+        {/* A bordered box, so the field reads as one to click and type in; Enter keeps it and moves on. */}
+        <Box borderStyle="round" borderDimColor={!note} paddingX={1} marginTop={1} flexShrink={0}>
+          <Input key={`ans${c.id}`} rows={rows} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => answerAndGo(c.id, v)} />
+        </Box>
+        <Box columnGap={2} marginTop={1} flexShrink={0}>
+          <Button key={`yes${c.id}`} plain hotkey="y" label="Yes" onPress={() => answerAndGo(c.id, 'Yes')} />
+          <Button key={`no${c.id}`} plain hotkey="n" label="No" onPress={() => answerAndGo(c.id, 'No')} />
+          <Box flexGrow={1} />
+          {/* Peel it off: a new session forked from this one, opening on the thread. Nothing runs here. */}
+          <Button key={`fork${c.id}`} label="Fork" onPress={async press => {
+            const opener = `Pick up open thread ${ref(c)} from where we left it.${note ? ` ${note}` : ''}`
+            const copied = await $.ui.copy({ text: `claude --resume ${await $.session.id()} --fork-session ${shq(opener)}`, surface: press.surface })
+            $.ui.toast(copied.isCopied ? `Fork command for T${c.id} copied: paste it in a new terminal` : `Couldn't copy the fork command (${copied.reason})`)
+          }} />
+          {/* Written only when pressed, by the session that has the context, through the handoff skill. */}
+          <Button key={`handoff${c.id}`} label="Handoff" onPress={() =>
+            queueSend($, `Use the handoff skill to write a handoff for just open thread ${ref(c)}, so a fresh session can pick it up cold, and copy it to the clipboard.${note ? ` My note on it: ${note}` : ''}`,
+              `a handoff for T${c.id}`, note ? [c.id] : [])} />
+          {!c.file && (
+            <Button key={`promote${c.id}`} label="Promote" onPress={async () => {
+              await $.prompt.fill({ text: `Use the ideas skill to record this thread as an open question in docs/ideas/${slug(c.title)}.md: ${c.title}`, mode: 'insert' })
+              await save($, old => patch(old, c.id, x => ({ ...x, closedAt: old.turn })))
+            }} />
+          )}
+        </Box>
+      </Box>,
     )
   })
 }

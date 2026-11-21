@@ -6,6 +6,8 @@ export type Card = {
   id: number
   title: string
   file?: string
+  /** Claude's suggested answer, given when it opened the thread (or later with `= T<n>`). */
+  rec?: string
   openedAt: number
   closedAt?: number
 }
@@ -15,6 +17,6 @@ export type Board = { root: string; turn: number; cards: Card[] }
 
 declare module 'claude-code' {
   interface PluginState {
-    threads: { board: Shaped<Board | null>; briefed: boolean; drafts: Record<string, string>; pending: Pending | null; expanded: Record<string, boolean>; focused: number | null; first: number }
+    threads: { board: Shaped<Board | null>; briefed: boolean; drafts: Record<string, string>; pending: Pending | null; page: number | null }
   }
 }
