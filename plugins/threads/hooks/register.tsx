@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, ToolSpec } from 'claude-code'
 
 import type { Board, Card } from '../types'
 
@@ -8,6 +8,24 @@ const CAP = 7
 // Change the tag when Board's fields change: an older stored shape reads as null.
 const board = atom({ plugin: 'threads', key: 'board' } as const, null, { shape: 'board-1' })
 const briefed = atom({ plugin: 'threads', key: 'briefed' } as const, false)
+// Answers typed into cards and not yet sent, by card id.
+const drafts = atom({ plugin: 'threads', key: 'drafts' } as const, {} as Record<string, string>)
+
+const OPEN_TOOL = 'mcp__threads__open'
+const CLOSE_TOOL = 'mcp__threads__close'
+// Left to the engine's rule (behind ToolSearch), so the descriptions cost next to nothing per request.
+const TOOLS: ToolSpec[] = [
+  {
+    name: 'open',
+    description: 'Open a thread: a side question worth coming back to, phrased as the next question to ask. Same as a `+` line in a threads block; use one or the other. Answers with its id.',
+    inputSchema: { type: 'object', properties: { title: { type: 'string' }, file: { type: 'string', description: 'A file the thread lives in, if any' } }, required: ['title'] },
+  },
+  {
+    name: 'close',
+    description: 'Close an open thread by its id (T3), as listed beside the user\'s prompt. Same as a `- T<n>` line in a threads block.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'T<n>' } }, required: ['id'] },
+  },
+]
 
 // Constant text, so the system prompt's cache holds from turn to turn.
 const SECTION = {
@@ -16,7 +34,7 @@ const SECTION = {
   text: [
     'Open threads: when a turn opens a side question worth coming back to, or settles one already open, end the reply with a fenced ```threads block of changes only, one per line:',
     '`+ <the thread, phrased as the next question to ask> | <optional file path>` to open one, `- T<n>` to close one.',
-    'Never repeat the whole list; ids are assigned for you and show up in prompts as T<n> (<text>).',
+    'Never repeat the whole list; ids are assigned for you and show up in prompts as T<n> (<text>). The mcp__threads__open and mcp__threads__close tools do the same.',
   ].join('\n'),
 } as const
 
@@ -108,10 +126,28 @@ async function save($: EngineInterface, fn: (b: Board) => Board): Promise<Board 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 't', description: 'Threads: /t <text> adds a card, /t alone opens the pane', argumentHint: '[thread | file]' })
+    await Promise.all(TOOLS.map(tool => $.tool.register(tool).catch(() => undefined)))
     const stored = (await $.store.get(`board:${e.cwd}`)) as Board | undefined
     await update($, board, old => (old?.root === e.cwd ? old : stored ?? { root: e.cwd, turn: 0, cards: [] }))
     await save($, b => b)
     return next(e)
+  })
+
+  // Answered here, ahead of the permission check: no prompt for either. A change made
+  // mid-turn dates to the turn's end, as the block's do.
+  on('tool.call', { tool: OPEN_TOOL }, async ($, e) => {
+    const { title, file } = e as unknown as { title?: string; file?: string }
+    if (!title?.trim()) return { result: 'No title given; nothing opened.' }
+    const b = await save($, old => ({ ...addCard({ ...old, turn: old.turn + 1 }, title.trim(), file?.trim() || undefined), turn: old.turn }))
+    return { result: `Opened T${b?.cards.at(-1)?.id}.` }
+  })
+
+  on('tool.call', { tool: CLOSE_TOOL }, async ($, e) => {
+    const id = Number(String((e as unknown as { id?: string }).id ?? '').replace(/^T/i, ''))
+    const card = (await read($, board))?.cards.find(c => c.id === id && isOpen(c))
+    if (!card) return { result: `No open thread T${id}.` }
+    await save($, old => patch(old, id, c => ({ ...c, closedAt: old.turn + 1 })))
+    return { result: `Closed T${id}.` }
   })
 
   on('prompt.compose', async ($, e, next) => {
@@ -165,15 +201,29 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e)) // never hold a prompt back over a card lookup
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Input } = $.ui.resolve(e)
     const b = await read($, board)
     if (!b) return <Text dimColor>Loading…</Text>
     const { cards, hidden } = visible(b)
     const viewing = e.props.view?.agentId
     const close = (id: number) => save($, old => patch(old, id, c => ({ ...c, closedAt: old.turn })))
     const fill = (text: string) => $.prompt.fill({ text, mode: 'insert' })
+    const typed = await read($, drafts)
+    const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
+    const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
+    // Only the cards with an answer go; the rest stay as they are. Cards stay open: Claude closes what's settled.
+    const send = async () => {
+      const lines = answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`)
+      await $.prompt.submit({ text: `My answers on open threads:\n${lines.join('\n')}`, asUser: true })
+      await update($, drafts, d => Object.fromEntries(Object.entries(d).filter(([id]) => !answered.some(c => String(c.id) === id))))
+    }
     return (
       <Box flexDirection="column">
+        {answered.length > 0 && (
+          <Box marginBottom={1}>
+            <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
+          </Box>
+        )}
         {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
         {cards.map(c => {
           const age = b.turn - c.openedAt
@@ -188,9 +238,10 @@ export const register: Register = on => {
           return (
             <Box key={`c${c.id}`} flexDirection="column" marginBottom={1}>
               <Text>
-                <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age === 0 ? 'now' : `${age}t`}{done ? ' · result ready' : c.branch ? ' · branch running' : ''}</Text>
+                <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}{done ? ' · result ready' : c.branch ? ' · branch running' : ''}</Text>
               </Text>
               {c.file && <Text dimColor>{c.file}</Text>}
+              <Input key={`ans${c.id}`} placeholder="Answer…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
               <Box>
                 <Button key={`here${c.id}`} label="Here" onPress={() => fill(label(c))} />
                 {!c.file && (

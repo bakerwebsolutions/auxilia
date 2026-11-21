@@ -18,7 +18,7 @@ const PANE = {
 
 /** The engine beneath the plugin; returns what it saw filled, appended and spawned. */
 function engine(on: On, store: Record<string, unknown> = {}, messages: { role: 'user' | 'assistant'; text: string }[] = []) {
-  const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[], contexts: [] as string[][] }
+  const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[], contexts: [] as string[][], submits: [] as string[] }
   // The store in memory, held in `store` itself so a test reads what was written.
   on('store.get', (_, e) => ({ value: store[e.key] }))
   on('store.set', (_, e) => {
@@ -36,11 +36,13 @@ function engine(on: On, store: Record<string, unknown> = {}, messages: { role: '
     return { value: undefined }
   })
   on('command.register', () => ({ value: { command: 't' } }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__threads__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('prompt.submit', (_, e) => {
     seen.contexts.push([...(e.context ?? [])])
+    seen.submits.push(e.text)
     return { text: e.text }
   })
   on('prompt.fill', (_, e) => {
@@ -240,4 +242,45 @@ test('turned on mid-chat with no session.start: the first prompt briefs it', asy
   const { seen } = engine(on, {}, UNDER_WAY)
   await $.prompt.submit({ text: 'carry on' } as any)
   expect(briefs(seen)).toBe(1)
+})
+
+test('the open and close tools do what the block does, with no permission prompt', async ($, on) => {
+  engine(on)
+  await start($)
+  const opened = await $.tool.call({ tool: 'mcp__threads__open', title: 'Do we need a lock here?', file: 'src/lock.ts' } as any)
+  expect(opened.text ?? JSON.stringify(opened)).toContain('Opened T1.')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /lock here/ }))?.text).toContain('now')
+
+  const missing = await $.tool.call({ tool: 'mcp__threads__close', id: 'T9' } as any)
+  expect(missing.text ?? JSON.stringify(missing)).toContain('No open thread T9.')
+  await $.tool.call({ tool: 'mcp__threads__close', id: 'T1' } as any)
+  expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
+  // Struck through for the turn after this one, as a block's close is.
+  await $.turn.complete(answer('done'))
+  expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
+  await $.turn.complete(answer('done'))
+  expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('answers typed into a few cards go in one message; the Send button counts only those', async ($, on) => {
+  const { seen } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ Which DB?', '+ Ship Friday?', '+ Keep the old API?')))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Button', key: 'send' })).toBeUndefined()
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.input({ key: 'ans1', text: 'Postgres', kind: 'change' })
+  await ui.input({ key: 'ans3', text: 'No, drop it' })
+  expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 2 answers')
+  await ui.press({ key: 'send' })
+  expect(seen.submits.at(-1)).toBe('My answers on open threads:\nT1 (Which DB?): Postgres\nT3 (Keep the old API?): No, drop it')
+  // Sent drafts are cleared; every card stays open for Claude to close.
+  expect(await ui.find({ type: 'Button', key: 'send' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'done1' })).toBeDefined()
+  await ui.unmount()
 })
