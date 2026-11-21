@@ -1,0 +1,9 @@
+{
+  "name": "threads",
+  "version": "0.1.0",
+  "description": "Open threads from a long chat as cards in a pane: captured from the model's deltas or /t, one click to pick back up",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Dallan Baker"
+  }
+}

@@ -1,0 +1,192 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+const ROOT = '/work/alpha'
+const PANE = {
+  plugin: 'threads',
+  component: 'Pane',
+  requestId: 'threads',
+  props: {
+    title: 'Threads',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+/** The engine beneath the plugin; returns what it saw filled, appended and spawned. */
+function engine(on: On, store: Record<string, unknown> = {}) {
+  const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[] }
+  // The store in memory, held in `store` itself so a test reads what was written.
+  on('store.get', (_, e) => ({ value: store[e.key] }))
+  on('store.set', (_, e) => {
+    store[e.key] = e.value
+    return { value: undefined }
+  })
+  on('ui.status', (_, e) => {
+    seen.status = e.text
+    return { value: undefined }
+  })
+  const session = mock.session(on)
+  on('ui.toast', (_, e) => {
+    seen.toasts.push(JSON.stringify(e))
+    return { value: undefined }
+  })
+  on('command.register', () => ({ value: { command: 't' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.fill', (_, e) => {
+    seen.fills.push(e.text)
+    return { isFilled: true }
+  })
+  on('agent.spawn', (_, e) => {
+    seen.spawns.push(e.prompt)
+    return { model: 'sonnet', agentId: 'a1' }
+  })
+  on('ui.view', (_, e) => {
+    seen.views.push(e.agentId)
+    return { value: {} }
+  })
+  return { seen, session }
+}
+
+const answer = (text: string) => ({ answer: text, durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' as const })
+const block = (...lines: string[]) => `Some reply.\n\n\`\`\`threads\n${lines.join('\n')}\n\`\`\`\n`
+
+async function start($: any, cwd = ROOT) {
+  await $.session.start({ cwd, surface: 'terminal', isInteractive: true })
+}
+
+test('deltas: + adds cards with ids, - closes one, a malformed block is ignored', async ($, on) => {
+  const { session } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ Should the cache key include the locale? | src/cache.ts', '+ Is retry needed on 429?')))
+  await $.turn.complete(answer(block('- T1')))
+  await $.turn.complete(answer(block('+ fine line', 'this line is junk')))
+  await $.turn.complete(answer('```threads\n+ unclosed fence'))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /T2/ }))?.text).toContain('Is retry needed on 429?')
+  expect(await ui.find({ type: 'Text', text: /fine line/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /unclosed/ })).toBeUndefined()
+  // T1 closed two turns ago: past its one struck turn, so gone.
+  expect(await ui.find({ type: 'Text', text: /cache key/ })).toBeUndefined()
+  await ui.unmount()
+
+  // The model is told the ids it was given, in one appended row.
+  const rows = session.appended().map(r => JSON.stringify(r.message.content))
+  expect(rows.some(r => r.includes('T1 = Should the cache key include the locale?') && r.includes('T2 = Is retry needed'))).toBe(true)
+})
+
+test('a card the model closed shows struck for one turn, with undo', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ Alpha question')))
+  await $.turn.complete(answer(block('- T1')))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /Alpha question/ }))?.text).toContain('T1')
+    expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'undo1' })
+  expect(await ui.find({ type: 'Button', key: 'here1' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a prompt starting with ids expands each to its card text', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ Why is the build slow? | docs/build.md', '+ Rename the flag?')))
+  const r = await $.prompt.submit({ text: 'T1 go, T2 later, T9 unknown' } as any)
+  expect(r.text).toBe('T1 (Why is the build slow?, file docs/build.md) go, T2 (Rename the flag?) later, T9 unknown')
+  const plain = await $.prompt.submit({ text: 'what about T1?' } as any)
+  expect(plain.text).toBe('what about T1?')
+})
+
+test('/t adds a card by hand; /t alone opens the pane', async ($, on) => {
+  const { seen } = engine(on)
+  await start($)
+  const added = await $.command.run({ command: 't', args: 'Check the log rotation | ops/logrotate.conf', origin: { kind: 'user' }, presentation: {} } as any)
+  expect(added.text).toBe('Thread T1 added: Check the log rotation (ops/logrotate.conf)')
+  const opened = await $.command.run({ command: 't', args: '', origin: { kind: 'user' }, presentation: {} } as any)
+  expect(opened.text).toBe('Threads pane opened.')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /ops\/logrotate.conf/ }))?.text).toBe('ops/logrotate.conf')
+  await ui.press({ key: 'here1' })
+  expect(seen.fills).toEqual(['Check the log rotation (ops/logrotate.conf)'])
+  await ui.unmount()
+})
+
+test('the pane shows at most 7 cards, newest first, each with its age in turns', async ($, on) => {
+  engine(on)
+  await start($)
+  for (let i = 1; i <= 9; i++) await $.turn.complete(answer(block(`+ Question ${i}`)))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Question 9/ }))?.text).toContain('now')
+  expect((await ui.find({ type: 'Text', text: /Question 3/ }))?.text).toContain('6t')
+  expect(await ui.find({ type: 'Text', text: /Question 2/ })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /more/ }))?.text).toBe('+2 more')
+  await ui.unmount()
+})
+
+test('the store is keyed by project root', async ($, on) => {
+  const other = { root: '/work/beta', turn: 4, cards: [{ id: 1, title: 'Beta only', openedAt: 1 }] }
+  const store: Record<string, unknown> = { 'board:/work/beta': other }
+  const { seen } = engine(on, store)
+  await start($, ROOT)
+  await $.command.run({ command: 't', args: 'Alpha only', origin: { kind: 'user' }, presentation: {} } as any)
+  expect(store['board:/work/beta']).toEqual(other)
+  expect(JSON.stringify(store[`board:${ROOT}`])).toContain('Alpha only')
+  expect(seen.status).toBe('1 open')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Beta only/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a card reloads from the store in a new session of the same project', async ($, on) => {
+  engine(on, { [`board:${ROOT}`]: { root: ROOT, turn: 2, cards: [{ id: 4, title: 'Kept across sessions', openedAt: 1 }] } })
+  await start($)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Kept across/ }))?.text).toContain('T4')
+  await ui.unmount()
+})
+
+test('v1.1: Branch spawns an agent briefed with only the card and its file', async ($, on) => {
+  const { seen } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ How should eviction work? | docs/ideas/eviction.md', '+ No file here')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Button', key: 'branch2' })).toBeUndefined()
+  await ui.press({ key: 'branch1' })
+  expect(seen.spawns).toEqual(['Read docs/ideas/eviction.md first. Then work on this open thread, and end with a short result fit to record in that file:\n\nHow should eviction work?'])
+  await ui.unmount()
+})
+
+// The kit answers $.agent.spawn without an agentId (core sets it), so the
+// running branch is seeded from the store as an earlier session left it.
+test('v1.1: a branch result turns the card button into Promote', async ($, on) => {
+  const { seen } = engine(on, {
+    [`board:${ROOT}`]: { root: ROOT, turn: 3, cards: [{ id: 1, title: 'How should eviction work?', file: 'docs/ideas/eviction.md', openedAt: 1, branch: { agentId: 'a1' } }] },
+  })
+  await start($)
+  expect(seen.status).toBe('1 open · 1 branch')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Button', key: 'promote1' })).toBeUndefined()
+  await ui.press({ key: 'view1' })
+  expect(seen.views).toEqual(['a1'])
+
+  await $.turn.complete({ ...answer('LRU with a size cap.'), agentId: 'a1' })
+  expect((await ui.find({ type: 'Text', text: /eviction work/ }))?.text).toContain('result ready')
+  expect(seen.status).toBe('1 open')
+  await ui.press({ key: 'promote1' })
+  expect(seen.fills.at(-1)).toContain('docs/ideas/eviction.md')
+  expect(seen.fills.at(-1)).toContain('LRU with a size cap.')
+  expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
+  await ui.unmount()
+})

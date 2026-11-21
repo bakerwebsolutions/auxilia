@@ -12,6 +12,7 @@ on any machine.
 | [orchestrate](plugins/orchestrate/README.md) | Task router — detect the task type and run a pre-curated, model-tiered workflow (research · design · implement · debug · review · optimize): shared prelude → parallel fan-out (Sonnet builds, Haiku scouts) → converge; Opus orchestrates, swappable to Fable; parallel builders isolated in auto-cleaned git worktrees | `2.1.0` |
 | [copywriter](plugins/copywriter/README.md) | Customer-facing copy that doesn't read as generated: fact sheet + voice sample first, placeholders instead of filler, search/ad fit check, then a fresh-context reviewer for AI tells and unsupported claims | `1.0.0` |
 | [handoff](plugins/handoff/README.md) | `/handoff <goal>`: a cold-start prompt for a fresh session (verified/unverified state, dead ends, first step), saved as a collision-free file in /tmp or a repo-configured dir and copied to the clipboard | `1.0.0` |
+| [threads](plugins/threads/README.md) | Open threads of a long chat as cards in a pane: captured from the model's end-of-turn deltas or `/t`, `T3` ids expanded in prompts, one click to pick back up, promote to `docs/ideas/`, or branch to a fresh agent (a hooks-module mod on the early-access plugin API) | `0.1.0` |
 
 ## Install
 
