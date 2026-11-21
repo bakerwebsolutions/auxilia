@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolSpec } from 'claude-code'
 
-import type { Board, Card } from '../types'
+import type { Board, Card, Pending } from '../types'
 
 const PANE = 'threads'
 const CAP = 7
@@ -10,6 +10,9 @@ const board = atom({ plugin: 'threads', key: 'board' } as const, null, { shape: 
 const briefed = atom({ plugin: 'threads', key: 'briefed' } as const, false)
 // Answers typed into cards and not yet sent, by card id.
 const drafts = atom({ plugin: 'threads', key: 'drafts' } as const, {} as Record<string, string>)
+// A message waiting out its undo window before it is sent as the person.
+const pending = atom({ plugin: 'threads', key: 'pending' } as const, null as Pending | null)
+const UNDO_MS = 5000
 
 const OPEN_TOOL = 'mcp__threads__open'
 const CLOSE_TOOL = 'mcp__threads__close'
@@ -117,11 +120,29 @@ async function save($: EngineInterface, fn: (b: Board) => Board): Promise<Board 
   const b = await update($, board, old => (old ? fn(old) : old))
   if (!b) return b
   await $.store.set(`board:${b.root}`, b)
-  const open = b.cards.filter(isOpen)
-  const running = open.filter(c => c.branch && c.branch.result === undefined).length
-  $.ui.status(open.length ? `${open.length} open${running ? ` · ${running} branch` : ''}` : undefined)
+  const open = b.cards.filter(isOpen).length
+  $.ui.status(open ? `${open} open` : undefined)
   return b
 }
+
+/** Send `p` after the undo window, unless Undo cleared it or another took its place. */
+function arm($: EngineInterface, p: Pending, ms: number) {
+  $.clock.after(Math.max(0, ms), async () => {
+    if ((await read($, pending))?.at !== p.at) return
+    await update($, pending, () => null)
+    await $.prompt.submit({ text: p.text, asUser: true })
+    if (p.cardIds.length) await update($, drafts, d => Object.fromEntries(Object.entries(d).filter(([id]) => !p.cardIds.includes(Number(id)))))
+  })
+}
+
+async function queueSend($: EngineInterface, text: string, what: string, cardIds: number[]) {
+  const p: Pending = { text, what, cardIds, at: await $.clock.now() }
+  await update($, pending, () => p)
+  arm($, p, UNDO_MS)
+}
+
+/** One shell word, single-quoted. */
+const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -130,6 +151,9 @@ export const register: Register = on => {
     const stored = (await $.store.get(`board:${e.cwd}`)) as Board | undefined
     await update($, board, old => (old?.root === e.cwd ? old : stored ?? { root: e.cwd, turn: 0, cards: [] }))
     await save($, b => b)
+    // A reload stops timers: re-arm a send still waiting out its window.
+    const waiting = await read($, pending)
+    if (waiting) arm($, waiting, waiting.at + UNDO_MS - (await $.clock.now()))
     return next(e)
   })
 
@@ -168,15 +192,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId) {
-      const result = e.answer.slice(0, 8000)
-      const b = await read($, board)
-      if (b?.cards.some(c => c.branch?.agentId === e.agentId)) {
-        await save($, old => ({ ...old, cards: old.cards.map(c => (c.branch?.agentId === e.agentId ? { ...c, branch: { agentId: e.agentId!, result } } : c)) }))
-        $.ui.toast('A thread branch has a result ready')
-      }
-      return next(e)
-    }
+    if (e.agentId) return next(e)
     const deltas = parseDeltas(e.answer)
     await save($, old => {
       // A card closed last turn has had its one turn struck through: drop it.
@@ -205,21 +221,23 @@ export const register: Register = on => {
     const b = await read($, board)
     if (!b) return <Text dimColor>Loading…</Text>
     const { cards, hidden } = visible(b)
-    const viewing = e.props.view?.agentId
-    const close = (id: number) => save($, old => patch(old, id, c => ({ ...c, closedAt: old.turn })))
-    const fill = (text: string) => $.prompt.fill({ text, mode: 'insert' })
     const typed = await read($, drafts)
+    const waiting = await read($, pending)
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
     const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
-    // Only the cards with an answer go; the rest stay as they are. Cards stay open: Claude closes what's settled.
-    const send = async () => {
-      const lines = answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`)
-      await $.prompt.submit({ text: `My answers on open threads:\n${lines.join('\n')}`, asUser: true })
-      await update($, drafts, d => Object.fromEntries(Object.entries(d).filter(([id]) => !answered.some(c => String(c.id) === id))))
-    }
+    const ref = (c: Card) => `T${c.id} (${c.title}${c.file ? `, file ${c.file}` : ''})`
+    // Only the cards with text go, in one message; the rest stay as they are, and every card stays open.
+    const send = () =>
+      queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
+        `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
     return (
       <Box flexDirection="column">
-        {answered.length > 0 && (
+        {waiting ? (
+          <Box marginBottom={1} columnGap={2}>
+            <Text>Sending {waiting.what}…</Text>
+            <Button key="undo-send" variant="primary" label="Undo" onPress={() => update($, pending, () => null)} />
+          </Box>
+        ) : answered.length > 0 && (
           <Box marginBottom={1}>
             <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
           </Box>
@@ -227,7 +245,7 @@ export const register: Register = on => {
         {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
         {cards.map(c => {
           const age = b.turn - c.openedAt
-          const done = c.branch?.result !== undefined
+          const note = typed[c.id]?.trim()
           if (!isOpen(c))
             return (
               <Box key={`c${c.id}`}>
@@ -238,43 +256,30 @@ export const register: Register = on => {
           return (
             <Box key={`c${c.id}`} flexDirection="column" marginBottom={2}>
               <Text>
-                <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}{done ? ' · result ready' : c.branch ? ' · branch running' : ''}</Text>
+                <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}</Text>
               </Text>
               {c.file && <Text dimColor>{c.file}</Text>}
               {/* A bordered box, so the field reads as one to click and type in, not as text. */}
               <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1}>
-                <Input key={`ans${c.id}`} placeholder="Type an answer…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
+                <Input key={`ans${c.id}`} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
               </Box>
               <Box columnGap={2}>
-                <Button key={`here${c.id}`} label="Here" onPress={() => fill(label(c))} />
+                {/* Peel it off: a new session forked from this one, opening on the thread. Nothing runs here. */}
+                <Button key={`fork${c.id}`} label="Fork" onPress={async press => {
+                  const first = `Pick up open thread ${ref(c)} from where we left it.${note ? ` ${note}` : ''}`
+                  const copied = await $.ui.copy({ text: `claude --resume ${await $.session.id()} --fork-session ${shq(first)}`, surface: press.surface })
+                  $.ui.toast(copied.isCopied ? `Fork command for T${c.id} copied: paste it in a new terminal` : `Couldn't copy the fork command (${copied.reason})`)
+                }} />
+                {/* Written only when pressed, by the session that has the context, through the handoff skill. */}
+                <Button key={`handoff${c.id}`} label="Handoff" onPress={() =>
+                  queueSend($, `Use the handoff skill to write a handoff for just open thread ${ref(c)}, so a fresh session can pick it up cold, and copy it to the clipboard.${note ? ` My note on it: ${note}` : ''}`,
+                    `a handoff for T${c.id}`, note ? [c.id] : [])} />
                 {!c.file && (
                   <Button key={`promote${c.id}`} label="Promote" onPress={async () => {
-                    await fill(`Use the ideas skill to record this thread as an open question in docs/ideas/${slug(c.title)}.md: ${c.title}`)
-                    await close(c.id)
+                    await $.prompt.fill({ text: `Use the ideas skill to record this thread as an open question in docs/ideas/${slug(c.title)}.md: ${c.title}`, mode: 'insert' })
+                    await save($, old => patch(old, c.id, x => ({ ...x, closedAt: old.turn })))
                   }} />
                 )}
-                {c.file && done && (
-                  <Button key={`promote${c.id}`} label="Promote" variant="primary" onPress={async () => {
-                    await fill(`Record this result of the branch on "${c.title}" in ${c.file}:\n\n${c.branch!.result}`)
-                    await close(c.id)
-                  }} />
-                )}
-                {c.file && !c.branch && (
-                  <Button key={`branch${c.id}`} label="Branch" onPress={async () => {
-                    const { agentId } = await $.agent.spawn({
-                      description: `Thread T${c.id}`,
-                      prompt: `Read ${c.file} first. Then work on this open thread, and end with a short result fit to record in that file:\n\n${c.title}`,
-                    })
-                    if (!agentId) return
-                    await save($, old => patch(old, c.id, x => ({ ...x, branch: { agentId } })))
-                    const shown = await $.ui.view({ agentId })
-                    if (shown.deny) $.ui.toast(`Branch T${c.id} started; switch to it from the tasks list (${shown.deny})`)
-                  }} />
-                )}
-                {c.branch && (
-                  <Button key={`view${c.id}`} label={viewing === c.branch.agentId ? 'Back' : 'View'} onPress={() => $.ui.view(viewing === c.branch!.agentId ? {} : { agentId: c.branch!.agentId })} />
-                )}
-                <Button key={`done${c.id}`} label="✓" onPress={() => close(c.id)} />
               </Box>
             </Box>
           )

@@ -8,12 +8,11 @@ A Claude Code mod that keeps the open threads of a long chat (the side questions
 - Beside each prompt you send (never in it), Claude also reads the open cards with their ids, so it can close one with `- T<n>` even after a compaction. It's left out when nothing is open.
 - Turned on in a chat already under way, where the system prompt can no longer change, the same instruction goes beside your first prompt, asking Claude to restate any threads that earlier replies listed and that are still open as `+` lines. It does this once per chat.
 - `/t <text> [| file]` adds a card by hand. `/t` alone opens the **Threads** pane.
-- The pane shows up to 7 cards, newest first, with each card's age in turns and its file. **Here** puts the card's text in the prompt box without sending it, **✓** closes the card, and **Promote** fills a prompt that records the thread in `docs/ideas/<slug>.md` and closes the card. A closed card stays struck through for one turn with **undo**.
+- The pane shows up to 7 cards, newest first, with each card's age in turns and its file. Each card has a box to answer it or ask about it, and three buttons: **Fork** copies `claude --resume <this session> --fork-session '<the thread>'` to paste in a new terminal (nothing runs here); **Handoff** asks Claude, only when pressed, to write a handoff for just that thread with the handoff skill and copy it; **Promote** fills a prompt that records the thread in `docs/ideas/<slug>.md` and closes the card. A card Claude closed stays struck through for one turn with **undo**.
 - A prompt that starts with an id (`T3 go, T5 later`) has each id expanded to its card's text, so it works after `/clear`.
-- Each open card has an answer field. Type into as few or as many as you like; a **Send N answers** button appears once any has text and sends just those, in one message as you (`T1 (Which DB?): Postgres`). The cards stay open for Claude to close what's settled.
+- Type into as few cards as you like; a **Send N answers** button appears once any has text and sends just those, in one message as you (`T1 (Which DB?): Postgres`). Send and Handoff wait 5 seconds with an **Undo** before they go. Cards stay open for Claude to close what's settled.
 - Claude can also open and close threads with two tools, `mcp__threads__open` and `mcp__threads__close`, which the mod answers itself with no permission prompt. They sit behind tool search, so they add next to nothing per request; the block still works.
-- The status line shows `N open` (and `· 1 branch` while one runs).
-- **Branch** (only on cards with a file) starts a fresh agent briefed with the card and "read <file> first", and switches the view to it. When it finishes, the card shows "result ready" and its button turns into **Promote**, which fills a prompt to record the result in the file. **View**/**Back** switches into and out of the branch.
+- The status line shows `N open`.
 
 Cards are kept per project in the plugin's store under `board:<project root>`.
 

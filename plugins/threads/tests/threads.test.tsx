@@ -16,14 +16,20 @@ const PANE = {
   },
 } as const
 
-/** The engine beneath the plugin; returns what it saw filled, appended and spawned. */
+/** The engine beneath the plugin; returns what it saw, and the clock. */
 function engine(on: On, store: Record<string, unknown> = {}, messages: { role: 'user' | 'assistant'; text: string }[] = []) {
-  const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[], contexts: [] as string[][], submits: [] as string[] }
+  const seen = { fills: [] as string[], copies: [] as string[], status: undefined as string | undefined, toasts: [] as string[], contexts: [] as string[][], submits: [] as string[] }
   // The store in memory, held in `store` itself so a test reads what was written.
   on('store.get', (_, e) => ({ value: store[e.key] }))
   on('store.set', (_, e) => {
     store[e.key] = e.value
     return { value: undefined }
+  })
+  const clock = mock.clock(on, { now: 1_000 })
+  on('session.id', () => ({ value: 'sess-1' }))
+  on('ui.copy', (_, e) => {
+    seen.copies.push(e.text)
+    return { value: { isCopied: true } }
   })
   on('ui.status', (_, e) => {
     seen.status = e.text
@@ -49,15 +55,7 @@ function engine(on: On, store: Record<string, unknown> = {}, messages: { role: '
     seen.fills.push(e.text)
     return { isFilled: true }
   })
-  on('agent.spawn', (_, e) => {
-    seen.spawns.push(e.prompt)
-    return { model: 'sonnet', agentId: 'a1' }
-  })
-  on('ui.view', (_, e) => {
-    seen.views.push(e.agentId)
-    return { value: {} }
-  })
-  return { seen, session }
+  return { seen, session, clock }
 }
 
 const answer = (text: string) => ({ answer: text, durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' as const })
@@ -101,7 +99,7 @@ test('a card the model closed shows struck for one turn, with undo', async ($, o
   }
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'undo1' })
-  expect(await ui.find({ type: 'Button', key: 'here1' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'fork1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -124,8 +122,7 @@ test('/t adds a card by hand; /t alone opens the pane', async ($, on) => {
   expect(opened.text).toBe('Threads pane opened.')
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /ops\/logrotate.conf/ }))?.text).toBe('ops/logrotate.conf')
-  await ui.press({ key: 'here1' })
-  expect(seen.fills).toEqual(['Check the log rotation (ops/logrotate.conf)'])
+  for (const gone of ['here1', 'branch1', 'done1']) expect(await ui.find({ type: 'Button', key: gone })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -160,40 +157,6 @@ test('a card reloads from the store in a new session of the same project', async
   await start($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /Kept across/ }))?.text).toContain('T4')
-  await ui.unmount()
-})
-
-test('v1.1: Branch spawns an agent briefed with only the card and its file', async ($, on) => {
-  const { seen } = engine(on)
-  await start($)
-  await $.turn.complete(answer(block('+ How should eviction work? | docs/ideas/eviction.md', '+ No file here')))
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Button', key: 'branch2' })).toBeUndefined()
-  await ui.press({ key: 'branch1' })
-  expect(seen.spawns).toEqual(['Read docs/ideas/eviction.md first. Then work on this open thread, and end with a short result fit to record in that file:\n\nHow should eviction work?'])
-  await ui.unmount()
-})
-
-// The kit answers $.agent.spawn without an agentId (core sets it), so the
-// running branch is seeded from the store as an earlier session left it.
-test('v1.1: a branch result turns the card button into Promote', async ($, on) => {
-  const { seen } = engine(on, {
-    [`board:${ROOT}`]: { root: ROOT, turn: 3, cards: [{ id: 1, title: 'How should eviction work?', file: 'docs/ideas/eviction.md', openedAt: 1, branch: { agentId: 'a1' } }] },
-  })
-  await start($)
-  expect(seen.status).toBe('1 open · 1 branch')
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Button', key: 'promote1' })).toBeUndefined()
-  await ui.press({ key: 'view1' })
-  expect(seen.views).toEqual(['a1'])
-
-  await $.turn.complete({ ...answer('LRU with a size cap.'), agentId: 'a1' })
-  expect((await ui.find({ type: 'Text', text: /eviction work/ }))?.text).toContain('result ready')
-  expect(seen.status).toBe('1 open')
-  await ui.press({ key: 'promote1' })
-  expect(seen.fills.at(-1)).toContain('docs/ideas/eviction.md')
-  expect(seen.fills.at(-1)).toContain('LRU with a size cap.')
-  expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -264,8 +227,8 @@ test('the open and close tools do what the block does, with no permission prompt
   await ui.unmount()
 })
 
-test('answers typed into a few cards go in one message; the Send button counts only those', async ($, on) => {
-  const { seen } = engine(on)
+test('answers typed into a few cards go in one message after the undo window; Send counts only those', async ($, on) => {
+  const { seen, clock } = engine(on)
   await start($)
   await $.turn.complete(answer(block('+ Which DB?', '+ Ship Friday?', '+ Keep the old API?')))
   for (const surface of ['terminal', 'desktop'] as const) {
@@ -275,12 +238,55 @@ test('answers typed into a few cards go in one message; the Send button counts o
   }
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.input({ key: 'ans1', text: 'Postgres', kind: 'change' })
-  await ui.input({ key: 'ans3', text: 'No, drop it' })
+  await ui.input({ key: 'ans3', text: 'Why not keep it?' })
   expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 2 answers')
   await ui.press({ key: 'send' })
-  expect(seen.submits.at(-1)).toBe('My answers on open threads:\nT1 (Which DB?): Postgres\nT3 (Keep the old API?): No, drop it')
+  expect((await ui.find({ type: 'Text', text: /Sending/ }))?.text).toBe('Sending 2 answers…')
+  await clock.advance(4_000)
+  expect(seen.submits).toEqual([])
+  await clock.advance(1_000)
+  expect(seen.submits).toEqual(['On open threads:\nT1 (Which DB?): Postgres\nT3 (Keep the old API?): Why not keep it?'])
   // Sent drafts are cleared; every card stays open for Claude to close.
   expect(await ui.find({ type: 'Button', key: 'send' })).toBeUndefined()
-  expect(await ui.find({ type: 'Button', key: 'done1' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'fork1' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Undo inside the window sends nothing and keeps the drafts', async ($, on) => {
+  const { seen, clock } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ Which DB?')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.input({ key: 'ans1', text: 'Postgres', kind: 'change' })
+  await ui.press({ key: 'send' })
+  await ui.press({ key: 'undo-send' })
+  await clock.advance(10_000)
+  expect(seen.submits).toEqual([])
+  expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 1 answer')
+  await ui.unmount()
+})
+
+test('Fork copies a command that forks this session onto the thread; nothing is sent', async ($, on) => {
+  const { seen, clock } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block("+ What's the retry policy? | src/retry.ts")))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.input({ key: 'ans1', text: 'try backoff', kind: 'change' })
+  await ui.press({ key: 'fork1' })
+  expect(seen.copies).toEqual([`claude --resume sess-1 --fork-session 'Pick up open thread T1 (What'\\''s the retry policy?, file src/retry.ts) from where we left it. try backoff'`])
+  await clock.advance(10_000)
+  expect(seen.submits).toEqual([])
+  await ui.unmount()
+})
+
+test('Handoff asks for the handoff only when pressed, through the undo window', async ($, on) => {
+  const { seen, clock } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ Migrate the queue? | docs/queue.md')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'handoff1' })
+  expect((await ui.find({ type: 'Text', text: /Sending/ }))?.text).toBe('Sending a handoff for T1…')
+  await clock.advance(5_000)
+  expect(seen.submits).toEqual(['Use the handoff skill to write a handoff for just open thread T1 (Migrate the queue?, file docs/queue.md), so a fresh session can pick it up cold, and copy it to the clipboard.'])
   await ui.unmount()
 })
