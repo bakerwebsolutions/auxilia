@@ -15,6 +15,8 @@ const pending = atom({ plugin: 'threads', key: 'pending' } as const, null as Pen
 const UNDO_MS = 5000
 // Cards shown with their box and buttons; every other card is one line, to browse.
 const expanded = atom({ plugin: 'threads', key: 'expanded' } as const, {} as Record<string, boolean>)
+// The card whose row or controls hold the pane's focus ring, for the y and n keys.
+const focused = atom({ plugin: 'threads', key: 'focused' } as const, null as number | null)
 
 const OPEN_TOOL = 'mcp__threads__open'
 const CLOSE_TOOL = 'mcp__threads__close'
@@ -218,6 +220,14 @@ export const register: Register = on => {
     return next({ ...e, text, ...(notes.length ? { context: [...(e.context ?? []), ...notes] } : {}) })
   }).catch(($, e, next) => next(e)) // never hold a prompt back over a card lookup
 
+  // Follow the ring: `row3`, `ans3`, `fork3`... all mean card 3; any other element, none.
+  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const r = await next(e)
+    const id = /^(?:row|ans|fork|handoff|promote)(\d+)$/.exec(e.element ?? '')?.[1]
+    await update($, focused, () => (id ? Number(id) : null))
+    return r
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const b = await read($, board)
@@ -225,7 +235,15 @@ export const register: Register = on => {
     const { cards, hidden } = visible(b)
     const typed = await read($, drafts)
     const opened = await read($, expanded)
-    const toggle = (id: number) => update($, expanded, x => ({ ...x, [id]: !x[id] }))
+    // Enter (or a click) on a collapsed row opens it with the cursor in its box; on an open one, closes it.
+    const toggle = async (id: number) => {
+      const isOpening = !opened[id]
+      await update($, expanded, x => ({ ...x, [id]: isOpening }))
+      await update($, focused, () => id)
+      if (isOpening) await $.ui.focus({ requestId: PANE, key: `ans${id}` }).catch(() => undefined)
+    }
+    const here = await read($, focused)
+    const width = Math.max(10, e.props.bodyColumns - 2)
     const waiting = await read($, pending)
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
     const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
@@ -234,6 +252,15 @@ export const register: Register = on => {
     const send = () =>
       queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
         `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
+    // y / n on a focused row: answer it and step to the next open row, to be sent with the rest.
+    const openIds = cards.filter(isOpen).map(c => c.id)
+    const quick = async (id: number, text: string) => {
+      await setDraft(id, text)
+      const after = openIds[openIds.indexOf(id) + 1]
+      await update($, focused, () => after ?? id)
+      if (after !== undefined) await $.ui.focus({ requestId: PANE, key: `row${after}` }).catch(() => undefined)
+    }
+    const target = here !== null && openIds.includes(here) ? here : null
     return (
       <Box flexDirection="column" minHeight={e.props.placement === 'inline' ? undefined : e.props.scroll.bodyRows}>
         {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
@@ -254,9 +281,16 @@ export const register: Register = on => {
               {isOpenHere ? '▾' : '▸'} <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}{note ? ' ✎' : ''}</Text>
             </Button>
           )
-          if (!isOpenHere) return <Box key={`c${c.id}`}>{row}</Box>
+          const rule = <Text dimColor>{'─'.repeat(width)}</Text>
+          if (!isOpenHere)
+            return (
+              <Box key={`c${c.id}`} flexDirection="column">
+                {row}
+                {rule}
+              </Box>
+            )
           return (
-            <Box key={`c${c.id}`} flexDirection="column" marginY={1}>
+            <Box key={`c${c.id}`} flexDirection="column">
               {row}
               {c.file && <Text dimColor>  {c.file}</Text>}
               {/* A bordered box, so the field reads as one to click and type in, not as text. */}
@@ -281,13 +315,20 @@ export const register: Register = on => {
                   }} />
                 )}
               </Box>
+              <Box marginTop={1}>{rule}</Box>
             </Box>
           )
         })}
         {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
         {/* Sending sits in the pane's bottom right corner, out of the list's way. */}
         <Box flexGrow={1} />
-        <Box justifyContent="flex-end" marginTop={1}>
+        <Box justifyContent="flex-end" marginTop={1} columnGap={2}>
+          {target !== null && !waiting && (
+            <>
+              <Button key="yes" hotkey="y" label={`yes T${target}`} onPress={() => quick(target, 'Yes')} />
+              <Button key="no" hotkey="n" label={`no T${target}`} onPress={() => quick(target, 'No')} />
+            </>
+          )}
           {waiting ? (
             <Box columnGap={2}>
               <Text>Sending {waiting.what}…</Text>

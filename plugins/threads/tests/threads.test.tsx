@@ -325,3 +325,35 @@ test('cards start as one line; the chevron line expands one, and a typed card sh
   expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 1 answer')
   await ui.unmount()
 })
+
+test('Enter on a collapsed row opens it with its box drawn', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ First?', '+ Second?')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row1' })
+  expect(await ui.find({ type: 'Input', key: 'ans1' })).toBeDefined()
+  await ui.unmount()
+})
+
+// The kit has no focus ring, so the current row is set by pressing it, as a click does.
+test('y and n answer the current row and step to the next; a separator follows every row', async ($, on) => {
+  const { seen } = engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ First?', '+ Second?', '+ Third?')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Button', key: 'yes' })).toBeUndefined()
+  expect(await ui.findAll({ type: 'Text', text: /^─+$/ })).toHaveLength(3)
+  // Newest first: T3, T2, T1.
+  await ui.press({ key: 'row3' })
+  await ui.press({ key: 'row3' })
+  expect((await ui.find({ type: 'Button', key: 'yes' }))?.props.hotkey).toBe('y')
+  expect((await ui.find({ type: 'Button', key: 'no' }))?.props.hotkey).toBe('n')
+  await ui.press({ key: 'yes' })
+  expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T2')
+  await ui.press({ key: 'no' })
+  expect((await ui.find({ type: 'Button', key: 'row3' }))?.text).toContain('✎')
+  expect((await ui.find({ type: 'Button', key: 'row2' }))?.text).toContain('✎')
+  expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 2 answers')
+  await ui.unmount()
+})
