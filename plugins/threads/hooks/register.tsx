@@ -21,20 +21,44 @@ const focused = atom({ plugin: 'threads', key: 'focused' } as const, null as num
 const first = atom({ plugin: 'threads', key: 'first' } as const, 0)
 // The rail below the list: a rule, then the row of hints, y, n and Send.
 const RAIL = 2
-// The list's rows as last drawn, for the scroll hook (whose bodyRows may be the room, not what shows).
+// The list's rows and columns as last drawn, for the scroll hook (whose bodyRows may be the room, not what shows).
 let listRoom: number | null = null
+let listCols = 60
+
+/** What a card's height depends on: which cards are open, what is typed in them, the pane's width. */
+type Layout = { opened: Record<string, boolean>; typed: Record<string, string>; cols: number; room: number }
+
+// The answer box grows with its text, from 2 lines to 12; past that the text scrolls inside it.
+const BOX_MIN = 2
+const BOX_MAX = 12
+
+/** Lines the answer box takes for `text` in a pane `cols` wide: its wrapped lines and a spare one for the cursor. */
+export function boxRows(text: string, cols: number, cap = BOX_MAX): number {
+  // The field's width: the pane less the box's border and padding, and the Enter hint beside it while focused.
+  const w = Math.max(8, cols - 4 - 10)
+  const lines = text.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / w)), 0)
+  return Math.min(cap, BOX_MAX, Math.max(BOX_MIN, lines + 1))
+}
 
 /** Rows a run of cards takes, as the pane draws them (row and rule; an open card's box and buttons). */
-function rowsOf(cards: readonly Card[], opened: Record<string, boolean>): number {
-  // An open card: its row, the file, the answer box (3 lines, its border, a row above and below), buttons, rule.
-  return cards.reduce((n, c) => n + (c.closedAt !== undefined ? 1 : !opened[c.id] ? 2 : 11 + (c.file ? 1 : 0)), 0)
+/** The answer box's lines for card `c`: grown to its text, but never so tall the card's buttons leave the list. */
+function cardBox(c: Card, l: Layout): number {
+  // Less one row for the "↑ N above" line that shows once the list has scrolled to it.
+  return boxRows(l.typed[c.id] ?? '', l.cols, Math.max(BOX_MIN, l.room - CARD_FRAME - (c.file ? 1 : 0) - 1))
+}
+// An open card's rows besides its box's lines: its row, the box's border and a row above and below, buttons, rule.
+const CARD_FRAME = 1 + 4 + 1 + 2
+
+function rowsOf(cards: readonly Card[], l: Layout): number {
+  const open = (c: Card) => CARD_FRAME + (c.file ? 1 : 0) + cardBox(c, l)
+  return cards.reduce((n, c) => n + (c.closedAt !== undefined ? 1 : !l.opened[c.id] ? 2 : open(c)), 0)
 }
 
 /** The first card to show so that card `idx` is in a list of `room` rows, moving as little as possible. */
-function keepInView(cards: readonly Card[], opened: Record<string, boolean>, top: number, idx: number, room: number): number {
+function keepInView(cards: readonly Card[], l: Layout, top: number, idx: number, room: number): number {
   if (idx < top) return idx
   let t = top
-  while (t < idx && rowsOf(cards.slice(t, idx + 1), opened) + (t > 0 ? 1 : 0) > room) t++
+  while (t < idx && rowsOf(cards.slice(t, idx + 1), l) + (t > 0 ? 1 : 0) > room) t++
   return t
 }
 
@@ -265,7 +289,8 @@ export const register: Register = on => {
       const at = rows.indexOf((await read($, focused)) ?? -1)
       const to = rows[at === -1 ? 0 : Math.min(rows.length - 1, Math.max(0, at + e.by))]!
       await update($, focused, () => to)
-      await update($, first, () => keepInView(cards, opened, top, cards.findIndex(c => c.id === to), room))
+      const layout = { opened, typed: await read($, drafts), cols: listCols, room }
+      await update($, first, () => keepInView(cards, layout, top, cards.findIndex(c => c.id === to), room))
       await $.ui.focus({ requestId: PANE, key: `row${to}` }).catch(() => undefined)
       return {}
     }
@@ -287,7 +312,7 @@ export const register: Register = on => {
       await update($, expanded, x => ({ ...x, [id]: isOpening }))
       await update($, focused, () => id)
       // Scroll just enough that the whole open card, box and buttons, shows above the rail.
-      if (isOpening) await update($, first, () => keepInView(cards, { ...opened, [id]: true }, top, cards.findIndex(c => c.id === id), room))
+      if (isOpening) await update($, first, () => keepInView(cards, { ...layout, opened: { ...opened, [id]: true } }, top, cards.findIndex(c => c.id === id), room))
       if (isOpening) await $.ui.focus({ requestId: PANE, key: `ans${id}` }).catch(() => undefined)
     }
     const here = await read($, focused)
@@ -296,18 +321,26 @@ export const register: Register = on => {
     // so the pane never scrolls: the list clips above a rail that stays on screen.
     const docked = e.props.placement !== 'inline'
     const avail = Math.max(RAIL + 3, Math.min(e.props.scroll.bodyRows, e.viewport?.rows ?? Infinity))
-    const listNeeds = rowsOf(cards, opened) + (hidden > 0 ? 1 : 0) + (cards.length === 0 ? 1 : 0)
+    listCols = e.props.bodyColumns
+    const layout: Layout = { opened, typed, cols: e.props.bodyColumns, room: Number.MAX_SAFE_INTEGER }
+    const listNeeds = rowsOf(cards, layout) + (hidden > 0 ? 1 : 0) + (cards.length === 0 ? 1 : 0)
     // Docked, it fills the pane, so the rail sits at the bottom; inline, it is as short as it can be.
     const height = docked ? avail : Math.min(avail, listNeeds + RAIL)
     const room = height - RAIL
+    layout.room = room
     listRoom = room
     const top = Math.min(await read($, first), Math.max(0, cards.length - 1))
     const shown = cards.slice(top)
-    const below = rowsOf(shown, opened) + (top > 0 ? 1 : 0) + (hidden > 0 ? 1 : 0) > room
+    const below = rowsOf(shown, layout) + (top > 0 ? 1 : 0) + (hidden > 0 ? 1 : 0) > room
     const hint = e.props.isFocused ? '↑↓ move · ⏎ type · y/n answer' : 'click here for the keys'
     const waiting = await read($, pending)
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
-    const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
+    // As the box grows with the text, keep the whole card (its buttons too) above the rail.
+    const setDraft = async (id: number, text: string) => {
+      const next = await update($, drafts, d => ({ ...d, [id]: text }))
+      const idx = cards.findIndex(c => c.id === id)
+      if (idx >= 0) await update($, first, t => keepInView(cards, { ...layout, typed: next }, Math.min(t, idx), idx, room))
+    }
     const ref = (c: Card) => `T${c.id} (${c.title}${c.file ? `, file ${c.file}` : ''})`
     // Only the cards with text go, in one message; the rest stay as they are, and every card stays open.
     const send = () =>
@@ -358,7 +391,7 @@ export const register: Register = on => {
               {c.file && <Text dimColor>  {c.file}</Text>}
               {/* A bordered box, so the field reads as one to click and type in, not as text. */}
               <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1} flexShrink={0}>
-                <Input key={`ans${c.id}`} rows={3} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
+                <Input key={`ans${c.id}`} rows={cardBox(c, layout)} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
               </Box>
               <Box columnGap={2}>
                 {/* Peel it off: a new session forked from this one, opening on the thread. Nothing runs here. */}

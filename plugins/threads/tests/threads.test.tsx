@@ -432,8 +432,36 @@ test('opening a card low in a short list scrolls it fully into view, box and but
   // 14 rows of list: all five rows fit collapsed (10); T1 open needs 11 of its own.
   expect(await ui.find({ type: 'Text', text: /above/ })).toBeUndefined()
   await ui.press({ key: 'row1' })
-  expect((await ui.find({ type: 'Input', key: 'ans1' }))?.props.rows).toBe(3)
+  expect((await ui.find({ type: 'Input', key: 'ans1' }))?.props.rows).toBe(2)
   expect((await ui.find({ type: 'Text', text: /above/ }))?.text).toMatch(/↑ \d above/)
   expect(await ui.find({ type: 'Text', text: /↓ more/ })).toBeUndefined()
   await ui.unmount()
+})
+
+test('the answer box grows with its text, up to 12 lines, and the card stays in view', async ($, on) => {
+  engine(on)
+  await start($)
+  for (let i = 1; i <= 3; i++) await $.turn.complete(answer(block(`+ Question ${i}`)))
+  // 60 columns: the field is 60 - 4 - 10 = 46 wide.
+  const SHORT = { ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 20 } } }
+  const ui = await $.ui.mount({ ...SHORT, surface: 'terminal' })
+  await ui.press({ key: 'row1' })
+  const rows = async () => (await ui.find({ type: 'Input', key: 'ans1' }))?.props.rows
+  expect(await rows()).toBe(2)
+  await ui.input({ key: 'ans1', text: 'x'.repeat(46), kind: 'change' })
+  expect(await rows()).toBe(2)
+  await ui.input({ key: 'ans1', text: 'x'.repeat(47), kind: 'change' })
+  expect(await rows()).toBe(3)
+  await ui.input({ key: 'ans1', text: 'one\ntwo\nthree', kind: 'change' })
+  expect(await rows()).toBe(4)
+  await ui.input({ key: 'ans1', text: 'x'.repeat(46 * 30), kind: 'change' })
+  // 18 list rows: the box stops at 18 - 8 - 1 = 9 lines, so the card (17 rows) and the "above" line show whole.
+  expect(await rows()).toBe(9)
+  expect((await ui.find({ type: 'Text', text: /above/ }))?.text).toMatch(/↑ \d above/)
+  expect(await ui.find({ type: 'Text', text: /↓ more/ })).toBeUndefined()
+  await ui.unmount()
+  // In a tall pane it stops at 12 lines, and the rest scrolls inside the box.
+  const tall = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await tall.find({ type: 'Input', key: 'ans1' }))?.props.rows).toBe(12)
+  await tall.unmount()
 })
