@@ -21,20 +21,26 @@ const SECTION = {
 } as const
 
 // The same instruction for a chat that was already under way when the mod loaded: its
-// system prompt is fixed, so this goes in once as a row at the end instead.
+// system prompt is fixed, so this rides beside the first prompt instead.
 const BRIEF = [
   'The threads plugin is now on in this chat. ' + SECTION.text,
   'In your next reply, end with a threads block holding one `+` line for each thread that earlier replies listed and that is still open (an "Open threads" list, say); leave out any already settled.',
 ].join('\n')
 
-/** Brief a chat that has messages but never had the section; once per session. */
-async function brief($: EngineInterface): Promise<void> {
-  if ((await read($, briefed)) === true) return
+/** BRIEF, for a chat that has messages but never had the section; once per session, else null. */
+async function brief($: EngineInterface): Promise<string | null> {
+  if ((await read($, briefed)) === true) return null
   await update($, briefed, () => true)
   const messages = await $.session.messages()
   const knows = messages.some(m => m.text.includes('```threads') || m.text.includes('threads plugin is now on'))
-  if (messages.length === 0 || knows) return
-  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: BRIEF }] } })
+  return messages.length === 0 || knows ? null : BRIEF
+}
+
+/** The open cards as the model reads them beside a prompt, newest first; null with none open. */
+export function openNote(cards: readonly Card[]): string | null {
+  const open = cards.filter(c => c.closedAt === undefined).sort((x, y) => y.id - x.id).slice(0, 20)
+  if (open.length === 0) return null
+  return `Open threads (close one with \`- T<n>\` in a threads block): ${open.map(c => `T${c.id} = ${label(c)}`).join('; ')}`
 }
 
 type Delta = { add: { title: string; file?: string } } | { close: number }
@@ -105,7 +111,6 @@ export const register: Register = on => {
     const stored = (await $.store.get(`board:${e.cwd}`)) as Board | undefined
     await update($, board, old => (old?.root === e.cwd ? old : stored ?? { root: e.cwd, turn: 0, cards: [] }))
     await save($, b => b)
-    await brief($)
     return next(e)
   })
 
@@ -137,31 +142,26 @@ export const register: Register = on => {
       return next(e)
     }
     const deltas = parseDeltas(e.answer)
-    let added: Card[] = []
     await save($, old => {
-      added = []
       // A card closed last turn has had its one turn struck through: drop it.
       let nb: Board = { ...old, turn: old.turn + 1, cards: old.cards.filter(c => isOpen(c) || c.closedAt! > old.turn) }
       for (const d of deltas) {
-        if ('add' in d) {
-          nb = addCard(nb, d.add.title, d.add.file)
-          added.push(nb.cards.at(-1)!)
-        } else nb = patch(nb, d.close, c => (isOpen(c) ? { ...c, closedAt: nb.turn } : c))
+        if ('add' in d) nb = addCard(nb, d.add.title, d.add.file)
+        else nb = patch(nb, d.close, c => (isOpen(c) ? { ...c, closedAt: nb.turn } : c))
       }
       return nb
     })
-    // Tell the model the ids it can close later: one small row at the end, nothing earlier changes.
-    if (added.length)
-      await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: `Threads opened: ${added.map(c => `T${c.id} = ${c.title}`).join('; ')}` }] } })
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
-    await brief($) // in case the mod came on mid-chat without a session.start
     const b = await read($, board)
     const text = b ? expandIds(e.text, b.cards) : e.text
-    return next(text === e.text ? e : { ...e, text })
+    // Beside the prompt, never in it: the model always knows the ids, even after a compaction.
+    const notes = [await brief($), b && openNote(b.cards)].filter((n): n is string => !!n)
+    if (text === e.text && notes.length === 0) return next(e)
+    return next({ ...e, text, ...(notes.length ? { context: [...(e.context ?? []), ...notes] } : {}) })
   }).catch(($, e, next) => next(e)) // never hold a prompt back over a card lookup
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

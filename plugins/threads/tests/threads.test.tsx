@@ -18,7 +18,7 @@ const PANE = {
 
 /** The engine beneath the plugin; returns what it saw filled, appended and spawned. */
 function engine(on: On, store: Record<string, unknown> = {}, messages: { role: 'user' | 'assistant'; text: string }[] = []) {
-  const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[] }
+  const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[], contexts: [] as string[][] }
   // The store in memory, held in `store` itself so a test reads what was written.
   on('store.get', (_, e) => ({ value: store[e.key] }))
   on('store.set', (_, e) => {
@@ -39,7 +39,10 @@ function engine(on: On, store: Record<string, unknown> = {}, messages: { role: '
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.submit', (_, e) => {
+    seen.contexts.push([...(e.context ?? [])])
+    return { text: e.text }
+  })
   on('prompt.fill', (_, e) => {
     seen.fills.push(e.text)
     return { isFilled: true }
@@ -63,7 +66,7 @@ async function start($: any, cwd = ROOT) {
 }
 
 test('deltas: + adds cards with ids, - closes one, a malformed block is ignored', async ($, on) => {
-  const { session } = engine(on)
+  const { seen } = engine(on)
   await start($)
   await $.turn.complete(answer(block('+ Should the cache key include the locale? | src/cache.ts', '+ Is retry needed on 429?')))
   await $.turn.complete(answer(block('- T1')))
@@ -78,9 +81,9 @@ test('deltas: + adds cards with ids, - closes one, a malformed block is ignored'
   expect(await ui.find({ type: 'Text', text: /cache key/ })).toBeUndefined()
   await ui.unmount()
 
-  // The model is told the ids it was given, in one appended row.
-  const rows = session.appended().map(r => JSON.stringify(r.message.content))
-  expect(rows.some(r => r.includes('T1 = Should the cache key include the locale?') && r.includes('T2 = Is retry needed'))).toBe(true)
+  // The model reads the open cards beside the next prompt, the prompt itself unchanged.
+  await $.prompt.submit({ text: 'next' } as any)
+  expect(seen.contexts.at(-1)).toEqual(['Open threads (close one with `- T<n>` in a threads block): T2 = Is retry needed on 429?'])
 })
 
 test('a card the model closed shows struck for one turn, with undo', async ($, on) => {
@@ -192,26 +195,25 @@ test('v1.1: a branch result turns the card button into Promote', async ($, on) =
   await ui.unmount()
 })
 
-const briefs = (session: { appended: () => readonly { message: { content: unknown } }[] }) =>
-  session.appended().filter(r => JSON.stringify(r.message.content).includes('threads plugin is now on')).length
+const briefs = (seen: { contexts: string[][] }) => seen.contexts.flat().filter(n => n.includes('threads plugin is now on')).length
 
 const UNDER_WAY = [
   { role: 'user' as const, text: 'Why is the build slow?' },
   { role: 'assistant' as const, text: 'Because of X.\n\nOpen threads:\n- T1 Should we cache deps?\n- T2 Is CI on the old runner?' },
 ]
 
-test('a chat already under way is briefed once, then its old list comes in as + lines', async ($, on) => {
-  const { session } = engine(on, {}, UNDER_WAY)
-  await start($)
-  expect(briefs(session)).toBe(1)
-  const row = JSON.stringify(session.appended()[0]?.message.content)
-  expect(row).toContain('```threads')
-  expect(row).toContain('earlier replies listed')
-
-  // A reload runs session.start again, and the first prompt checks too: no second brief.
+test('a chat already under way is briefed beside its first prompt, once', async ($, on) => {
+  const { seen } = engine(on, {}, UNDER_WAY)
   await start($)
   await $.prompt.submit({ text: 'go on' } as any)
-  expect(briefs(session)).toBe(1)
+  expect(briefs(seen)).toBe(1)
+  expect(seen.contexts[0]?.[0]).toContain('```threads')
+  expect(seen.contexts[0]?.[0]).toContain('earlier replies listed')
+
+  // A reload runs session.start again: still no second brief.
+  await start($)
+  await $.prompt.submit({ text: 'and then' } as any)
+  expect(briefs(seen)).toBe(1)
 
   await $.turn.complete(answer(block('+ Should we cache deps?', '+ Is CI on the old runner?')))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -220,21 +222,22 @@ test('a chat already under way is briefed once, then its old list comes in as + 
   await ui.unmount()
 })
 
-test('a new chat is not briefed: the system prompt section covers it', async ($, on) => {
-  const { session } = engine(on)
+test('a new chat is not briefed, and with no open cards nothing rides beside the prompt', async ($, on) => {
+  const { seen } = engine(on)
   await start($)
   await $.prompt.submit({ text: 'hello' } as any)
-  expect(briefs(session)).toBe(0)
+  expect(seen.contexts).toEqual([[]])
 })
 
 test('a chat that already uses threads blocks is not briefed', async ($, on) => {
-  const { session } = engine(on, {}, [...UNDER_WAY, { role: 'assistant', text: block('+ Already known') }])
+  const { seen } = engine(on, {}, [...UNDER_WAY, { role: 'assistant', text: block('+ Already known') }])
   await start($)
-  expect(briefs(session)).toBe(0)
+  await $.prompt.submit({ text: 'hi' } as any)
+  expect(briefs(seen)).toBe(0)
 })
 
 test('turned on mid-chat with no session.start: the first prompt briefs it', async ($, on) => {
-  const { session } = engine(on, {}, UNDER_WAY)
+  const { seen } = engine(on, {}, UNDER_WAY)
   await $.prompt.submit({ text: 'carry on' } as any)
-  expect(briefs(session)).toBe(1)
+  expect(briefs(seen)).toBe(1)
 })

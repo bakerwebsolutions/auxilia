@@ -5,7 +5,8 @@ A Claude Code mod that keeps the open threads of a long chat (the side questions
 ## How it works
 
 - A constant system-prompt section asks the model to end a turn that opens or settles a thread with a fenced `threads` block of changes only: `+ <next question> | <optional file>` and `- T<n>`. The mod parses it at the end of each main-loop turn and assigns ids.
-- Turned on in a chat already under way, where the system prompt can no longer change, it adds one note at the end of the chat with the same instruction, asking Claude to restate any threads that earlier replies listed and that are still open as `+` lines in its next reply. It does this once per chat.
+- Beside each prompt you send (never in it), Claude also reads the open cards with their ids, so it can close one with `- T<n>` even after a compaction. It's left out when nothing is open.
+- Turned on in a chat already under way, where the system prompt can no longer change, the same instruction goes beside your first prompt, asking Claude to restate any threads that earlier replies listed and that are still open as `+` lines. It does this once per chat.
 - `/t <text> [| file]` adds a card by hand. `/t` alone opens the **Threads** pane.
 - The pane shows up to 7 cards, newest first, with each card's age in turns and its file. **Here** puts the card's text in the prompt box without sending it, **✓** closes the card, and **Promote** fills a prompt that records the thread in `docs/ideas/<slug>.md` and closes the card. A closed card stays struck through for one turn with **undo**.
 - A prompt that starts with an id (`T3 go, T5 later`) has each id expanded to its card's text, so it works after `/clear`.
