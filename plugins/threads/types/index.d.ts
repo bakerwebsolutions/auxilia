@@ -16,6 +16,6 @@ export type Board = { root: string; turn: number; cards: Card[] }
 
 declare module 'claude-code' {
   interface PluginState {
-    threads: { board: Shaped<Board | null> }
+    threads: { board: Shaped<Board | null>; briefed: boolean }
   }
 }

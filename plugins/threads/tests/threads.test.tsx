@@ -17,7 +17,7 @@ const PANE = {
 } as const
 
 /** The engine beneath the plugin; returns what it saw filled, appended and spawned. */
-function engine(on: On, store: Record<string, unknown> = {}) {
+function engine(on: On, store: Record<string, unknown> = {}, messages: { role: 'user' | 'assistant'; text: string }[] = []) {
   const seen = { fills: [] as string[], spawns: [] as string[], views: [] as (string | undefined)[], status: undefined as string | undefined, toasts: [] as string[] }
   // The store in memory, held in `store` itself so a test reads what was written.
   on('store.get', (_, e) => ({ value: store[e.key] }))
@@ -30,6 +30,7 @@ function engine(on: On, store: Record<string, unknown> = {}) {
     return { value: undefined }
   })
   const session = mock.session(on)
+  on('session.messages', () => ({ value: messages.map(m => ({ ...m, toolUses: [] })) }))
   on('ui.toast', (_, e) => {
     seen.toasts.push(JSON.stringify(e))
     return { value: undefined }
@@ -189,4 +190,51 @@ test('v1.1: a branch result turns the card button into Promote', async ($, on) =
   expect(seen.fills.at(-1)).toContain('LRU with a size cap.')
   expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
   await ui.unmount()
+})
+
+const briefs = (session: { appended: () => readonly { message: { content: unknown } }[] }) =>
+  session.appended().filter(r => JSON.stringify(r.message.content).includes('threads plugin is now on')).length
+
+const UNDER_WAY = [
+  { role: 'user' as const, text: 'Why is the build slow?' },
+  { role: 'assistant' as const, text: 'Because of X.\n\nOpen threads:\n- T1 Should we cache deps?\n- T2 Is CI on the old runner?' },
+]
+
+test('a chat already under way is briefed once, then its old list comes in as + lines', async ($, on) => {
+  const { session } = engine(on, {}, UNDER_WAY)
+  await start($)
+  expect(briefs(session)).toBe(1)
+  const row = JSON.stringify(session.appended()[0]?.message.content)
+  expect(row).toContain('```threads')
+  expect(row).toContain('earlier replies listed')
+
+  // A reload runs session.start again, and the first prompt checks too: no second brief.
+  await start($)
+  await $.prompt.submit({ text: 'go on' } as any)
+  expect(briefs(session)).toBe(1)
+
+  await $.turn.complete(answer(block('+ Should we cache deps?', '+ Is CI on the old runner?')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /cache deps/ }))?.text).toContain('T1')
+  expect((await ui.find({ type: 'Text', text: /old runner/ }))?.text).toContain('T2')
+  await ui.unmount()
+})
+
+test('a new chat is not briefed: the system prompt section covers it', async ($, on) => {
+  const { session } = engine(on)
+  await start($)
+  await $.prompt.submit({ text: 'hello' } as any)
+  expect(briefs(session)).toBe(0)
+})
+
+test('a chat that already uses threads blocks is not briefed', async ($, on) => {
+  const { session } = engine(on, {}, [...UNDER_WAY, { role: 'assistant', text: block('+ Already known') }])
+  await start($)
+  expect(briefs(session)).toBe(0)
+})
+
+test('turned on mid-chat with no session.start: the first prompt briefs it', async ($, on) => {
+  const { session } = engine(on, {}, UNDER_WAY)
+  await $.prompt.submit({ text: 'carry on' } as any)
+  expect(briefs(session)).toBe(1)
 })

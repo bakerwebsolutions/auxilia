@@ -7,6 +7,7 @@ const PANE = 'threads'
 const CAP = 7
 // Change the tag when Board's fields change: an older stored shape reads as null.
 const board = atom({ plugin: 'threads', key: 'board' } as const, null, { shape: 'board-1' })
+const briefed = atom({ plugin: 'threads', key: 'briefed' } as const, false)
 
 // Constant text, so the system prompt's cache holds from turn to turn.
 const SECTION = {
@@ -18,6 +19,23 @@ const SECTION = {
     'Never repeat the whole list; ids are assigned for you and show up in prompts as T<n> (<text>).',
   ].join('\n'),
 } as const
+
+// The same instruction for a chat that was already under way when the mod loaded: its
+// system prompt is fixed, so this goes in once as a row at the end instead.
+const BRIEF = [
+  'The threads plugin is now on in this chat. ' + SECTION.text,
+  'In your next reply, end with a threads block holding one `+` line for each thread that earlier replies listed and that is still open (an "Open threads" list, say); leave out any already settled.',
+].join('\n')
+
+/** Brief a chat that has messages but never had the section; once per session. */
+async function brief($: EngineInterface): Promise<void> {
+  if ((await read($, briefed)) === true) return
+  await update($, briefed, () => true)
+  const messages = await $.session.messages()
+  const knows = messages.some(m => m.text.includes('```threads') || m.text.includes('threads plugin is now on'))
+  if (messages.length === 0 || knows) return
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: BRIEF }] } })
+}
 
 type Delta = { add: { title: string; file?: string } } | { close: number }
 
@@ -87,6 +105,7 @@ export const register: Register = on => {
     const stored = (await $.store.get(`board:${e.cwd}`)) as Board | undefined
     await update($, board, old => (old?.root === e.cwd ? old : stored ?? { root: e.cwd, turn: 0, cards: [] }))
     await save($, b => b)
+    await brief($)
     return next(e)
   })
 
@@ -139,6 +158,7 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
+    await brief($) // in case the mod came on mid-chat without a session.start
     const b = await read($, board)
     const text = b ? expandIds(e.text, b.cards) : e.text
     return next(text === e.text ? e : { ...e, text })
