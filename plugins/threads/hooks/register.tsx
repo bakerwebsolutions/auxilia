@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolSpec } from 'claude-code'
 
-import type { Board, Card, Pending } from '../types'
+import type { Board, Card, PagerMsg, PagerProps, Pending } from '../types'
 
 const PANE = 'threads'
 const CAP = 7
@@ -16,19 +16,6 @@ const UNDO_MS = 5000
 // The page the pager shows: a card's id, or 0 for Submit; null, the first open card.
 const page = atom({ plugin: 'threads', key: 'page' } as const, null as number | null)
 const SUBMIT = 0
-
-// The answer box, in a pane drawn inline (no fixed height): it grows with its text, 2 lines to 12.
-const BOX_MIN = 2
-const BOX_MAX = 12
-
-/** Lines `text` wraps to in `w` cells. */
-const linesOf = (text: string, w: number) => text.split('\n').reduce((n, l) => n + Math.max(1, Math.ceil(l.length / Math.max(1, w))), 0)
-
-/** Lines the answer box takes for `text` in a pane `cols` wide: its wrapped lines and a spare one for the cursor. */
-export function boxRows(text: string, cols: number, cap = BOX_MAX): number {
-  // The field's width: the pane less the box's border and padding, and the Enter hint beside it while focused.
-  return Math.min(cap, BOX_MAX, Math.max(BOX_MIN, linesOf(text, cols - 4 - 10) + 1))
-}
 
 const OPEN_TOOL = 'mcp__threads__open'
 const CLOSE_TOOL = 'mcp__threads__close'
@@ -181,12 +168,6 @@ const pages = (b: Board) => [...visible(b).cards.map(c => c.id), SUBMIT]
 /** The page to show: the one chosen while it still exists, else the first card (or Submit). */
 const current = (order: readonly number[], chosen: number | null) => (chosen !== null && order.includes(chosen) ? chosen : order[0]!)
 
-/** Turn to page `id`, the keys on its tab (or on Send), so the digits and y/n work straight away. */
-async function go($: EngineInterface, id: number) {
-  await update($, page, () => id)
-  await $.ui.focus({ requestId: PANE, key: id === SUBMIT ? 'send' : `tab${id}` }).catch(() => undefined)
-}
-
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 't', description: 'Threads: /t <text> adds a card, /t alone opens the pane', argumentHint: '[thread | file]' })
@@ -262,162 +243,82 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e)) // never hold a prompt back over a card lookup
 
 
-  // Up and Down, where the engine sends them, step between pages; nothing else scrolls the pane,
-  // whose tree is as tall as its body.
-  on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+  // The pager posts each act here; the change redraws it with new props.
+  on('ui.message', { requestId: PANE }, async ($, e) => {
+    const m = e.data as PagerMsg
     const b = await read($, board)
-    if (e.origin.kind !== 'person' || !b) return next(e)
-    if (!e.pointer && Math.abs(e.by) === 1) {
-      const order = pages(b)
-      const at = order.indexOf(current(order, await read($, page)))
-      await go($, order[Math.min(order.length - 1, Math.max(0, at + e.by))]!)
+    if (!b || !m || typeof m !== 'object') return {}
+    const card = (id: number) => b.cards.find(c => c.id === id)
+    const order = pages(b)
+    const after = (id: number) => order[Math.min(order.length - 1, order.indexOf(id) + 1)]!
+    const ref = (c: Card) => `T${c.id} (${c.title}${c.file ? `, file ${c.file}` : ''})`
+    const typed = await read($, drafts)
+    const note = (id: number) => typed[id]?.trim()
+    if ('go' in m) await update($, page, () => m.go)
+    else if ('draft' in m) await update($, drafts, d => ({ ...d, [m.draft.id]: m.draft.text }))
+    else if ('answer' in m) {
+      await update($, drafts, d => ({ ...d, [m.answer.id]: m.answer.text }))
+      await update($, page, () => after(m.answer.id))
+    } else if ('send' in m) {
+      const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
+      if (answered.length)
+        await queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
+          `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
+    } else if ('undoSend' in m) await update($, pending, () => null)
+    else if ('suggest' in m) {
+      const bare = visible(b).cards.filter(c => isOpen(c) && !c.rec)
+      if (bare.length)
+        await queueSend($, `For each of these open threads, suggest the answer you'd recommend, as a \`= T<n> <recommended answer>\` line in a threads block at the end of your reply: ${bare.map(ref).join('; ')}`,
+          `a request for ${bare.length} suggestion${bare.length === 1 ? '' : 's'}`, [])
+    } else if ('reopen' in m) await save($, old => patch(old, m.reopen, ({ closedAt, ...rest }) => rest))
+    else if ('fork' in m) {
+      const c = card(m.fork)
+      if (!c) return {}
+      const n = note(c.id)
+      const opener = `Pick up open thread ${ref(c)} from where we left it.${n ? ` ${n}` : ''}`
+      const copied = await $.ui.copy({ text: `claude --resume ${await $.session.id()} --fork-session ${shq(opener)}`, surface: e.surface })
+      $.ui.toast(copied.isCopied ? `Fork command for T${c.id} copied: paste it in a new terminal` : `Couldn't copy the fork command (${copied.reason})`)
+    } else if ('handoff' in m) {
+      const c = card(m.handoff)
+      if (!c) return {}
+      const n = note(c.id)
+      await queueSend($, `Use the handoff skill to write a handoff for just open thread ${ref(c)}, so a fresh session can pick it up cold, and copy it to the clipboard.${n ? ` My note on it: ${n}` : ''}`,
+        `a handoff for T${c.id}`, n ? [c.id] : [])
+    } else if ('promote' in m) {
+      const c = card(m.promote)
+      if (!c || c.file) return {}
+      await $.prompt.fill({ text: `Use the ideas skill to record this thread as an open question in docs/ideas/${slug(c.title)}.md: ${c.title}`, mode: 'insert' })
+      await save($, old => patch(old, c.id, x => ({ ...x, closedAt: old.turn })))
     }
     return {}
   })
 
+  // The pane holds one Client, the pager, which takes the keys (←/→ too) once clicked into.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Input } = $.ui.resolve(e)
+    if (e.surface !== 'terminal' && e.surface !== 'desktop') {
+      const { Text } = $.ui.resolve(e)
+      return <Text dimColor>The Threads pager draws in the terminal and the desktop app.</Text>
+    }
+    const { Box, Text, Client } = $.ui.resolve(e)
     const b = await read($, board)
     if (!b) return <Text dimColor>Loading…</Text>
     const { cards, hidden } = visible(b)
-    const typed = await read($, drafts)
     const order = pages(b)
-    const here = current(order, await read($, page))
     const waiting = await read($, pending)
-    const cols = e.props.bodyColumns
-    const width = Math.max(10, cols - 2)
-    // Docked, the page fills the pane and the box takes the room left; inline, it is as short as it can be.
     const docked = e.props.placement !== 'inline'
     const avail = Math.max(12, Math.min(e.props.scroll.bodyRows, e.viewport?.rows ?? Infinity))
-    const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
-    const ref = (c: Card) => `T${c.id} (${c.title}${c.file ? `, file ${c.file}` : ''})`
-    const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
-    // The page after `id`: the next card, then Submit.
-    const after = (id: number) => order[Math.min(order.length - 1, order.indexOf(id) + 1)]!
-    const answerAndGo = async (id: number, text: string) => {
-      await setDraft(id, text)
-      await go($, after(id))
+    const props: PagerProps = {
+      cards: cards.map(c => ({ id: c.id, title: c.title, ...(c.file ? { file: c.file } : {}), ...(c.rec ? { rec: c.rec } : {}), age: b.turn - c.openedAt, closed: !isOpen(c) })),
+      drafts: await read($, drafts),
+      page: current(order, await read($, page)),
+      pending: waiting?.what ?? null,
+      hidden,
+      bare: cards.filter(c => isOpen(c) && !c.rec).length,
     }
-
-    // The strip: a tab per card (its digit jumps to it, ✎ once answered), then Submit.
-    const strip = (
-      <Box columnGap={1} flexWrap="wrap" flexShrink={0}>
-        {cards.map((c, i) => (
-          <Button key={`tab${c.id}`} plain hotkey={String(i + 1)} dimColor={c.id !== here} onPress={() => (c.id === here && isOpen(c) ? $.ui.focus({ requestId: PANE, key: `ans${c.id}` }).catch(() => undefined) : go($, c.id))}>
-            <Text weight={c.id === here ? 'bold' : 'regular'} inverse={c.id === here} strikethrough={!isOpen(c)}>T{c.id}{typed[c.id]?.trim() ? '✎' : ''}</Text>
-          </Button>
-        ))}
-        <Button key="tab-submit" plain hotkey="s" dimColor={here !== SUBMIT} onPress={() => go($, SUBMIT)}>
-          <Text weight={here === SUBMIT ? 'bold' : 'regular'} inverse={here === SUBMIT}>Submit{answered.length ? ` (${answered.length})` : ''}</Text>
-        </Button>
-        {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
+    return (
+      <Box flexDirection="column" height={docked ? avail : 20}>
+        <Client key="pager" module="./pager.tsx" props={props} height={docked ? avail : 20} />
       </Box>
-    )
-    const stripLines = Math.max(1, Math.ceil((cards.length * 7 + 14) / Math.max(1, cols)))
-    const rule = <Text dimColor>{'─'.repeat(width)}</Text>
-    const footer = waiting ? (
-      <Box columnGap={2} flexShrink={0}>
-        <Text>Sending {waiting.what}…</Text>
-        <Button key="undo-send" variant="primary" label="Undo" onPress={() => update($, pending, () => null)} />
-      </Box>
-    ) : (
-      <Text dimColor>{e.props.isFocused ? `1–${Math.max(1, cards.length)} thread · s submit · ⏎ on a tab: type` : 'click here for the keys'}</Text>
-    )
-    const frame = (body: unknown) => (
-      <Box flexDirection="column" {...(docked ? { height: avail } : {})}>
-        {strip}
-        {rule}
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} overflow="hidden">{body as never}</Box>
-        {footer}
-      </Box>
-    )
-
-    if (here === SUBMIT) {
-      const open = cards.filter(isOpen)
-      const bare = open.filter(c => !c.rec)
-      const send = () =>
-        queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
-          `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
-      return frame(
-        <Box flexDirection="column">
-          {open.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
-          {answered.map(c => (
-            <Box key={`sum${c.id}`} flexDirection="column" flexShrink={0} marginBottom={1}>
-              <Text><Text bold>T{c.id}</Text> {c.title}</Text>
-              <Text>  → {typed[c.id]!.trim()}</Text>
-            </Box>
-          ))}
-          {open.length > 0 && answered.length < open.length && (
-            <Text dimColor>{open.length - answered.length} not answered: {answered.length ? 'they stay open.' : 'type into a thread, or press y or n on it.'}</Text>
-          )}
-          <Box columnGap={2} marginTop={1} flexShrink={0}>
-            {answered.length > 0 && !waiting && (
-              <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
-            )}
-            {/* Only threads opened before suggestions existed lack one: ask the session that has the context, once. */}
-            {bare.length > 0 && !waiting && (
-              <Button key="suggest" label={`Ask Claude to suggest answers (${bare.length})`} onPress={() =>
-                queueSend($, `For each of these open threads, suggest the answer you'd recommend, as a \`= T<n> <recommended answer>\` line in a threads block at the end of your reply: ${bare.map(ref).join('; ')}`,
-                  `a request for ${bare.length} suggestion${bare.length === 1 ? '' : 's'}`, [])} />
-            )}
-          </Box>
-        </Box>,
-      )
-    }
-
-    const c = cards.find(x => x.id === here)!
-    const age = b.turn - c.openedAt
-    const note = typed[c.id]?.trim()
-    if (!isOpen(c))
-      return frame(
-        <Box flexDirection="column">
-          <Text dimColor strikethrough>T{c.id} {c.title}</Text>
-          <Text dimColor>Claude closed this thread.</Text>
-          <Box marginTop={1}>
-            <Button key={`undo${c.id}`} label="Undo" onPress={() => save($, old => patch(old, c.id, ({ closedAt, ...rest }) => rest))} />
-          </Box>
-        </Box>,
-      )
-    const recLines = c.rec ? linesOf(`Suggested: ${c.rec}  u: use it`, width) : 0
-    // strip, rule, title, age line, suggestion, the box's margin and border, actions and its margin, footer.
-    const used = stripLines + 1 + linesOf(`T${c.id} ${c.title}`, width) + 1 + recLines + 3 + 2 + 1
-    const rows = docked ? Math.max(BOX_MIN, avail - used) : boxRows(typed[c.id] ?? '', cols)
-    return frame(
-      <Box flexDirection="column">
-        <Text><Text bold>T{c.id}</Text> {c.title}</Text>
-        <Text dimColor>{age <= 0 ? 'opened now' : `opened ${age} turn${age === 1 ? '' : 's'} ago`}{c.file ? ` · ${c.file}` : ''}</Text>
-        {!!c.rec && (
-          <Box columnGap={2} flexShrink={0}>
-            <Text><Text dimColor>Suggested:</Text> {c.rec}</Text>
-            <Button key={`use${c.id}`} plain hotkey="u" label="use it" onPress={() => answerAndGo(c.id, c.rec!)} />
-          </Box>
-        )}
-        {/* A bordered box, so the field reads as one to click and type in; Enter keeps it and moves on. */}
-        <Box borderStyle="round" borderDimColor={!note} paddingX={1} marginTop={1} flexShrink={0}>
-          <Input key={`ans${c.id}`} rows={rows} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => answerAndGo(c.id, v)} />
-        </Box>
-        <Box columnGap={2} marginTop={1} flexShrink={0}>
-          <Button key={`yes${c.id}`} plain hotkey="y" label="Yes" onPress={() => answerAndGo(c.id, 'Yes')} />
-          <Button key={`no${c.id}`} plain hotkey="n" label="No" onPress={() => answerAndGo(c.id, 'No')} />
-          <Box flexGrow={1} />
-          {/* Peel it off: a new session forked from this one, opening on the thread. Nothing runs here. */}
-          <Button key={`fork${c.id}`} label="Fork" onPress={async press => {
-            const opener = `Pick up open thread ${ref(c)} from where we left it.${note ? ` ${note}` : ''}`
-            const copied = await $.ui.copy({ text: `claude --resume ${await $.session.id()} --fork-session ${shq(opener)}`, surface: press.surface })
-            $.ui.toast(copied.isCopied ? `Fork command for T${c.id} copied: paste it in a new terminal` : `Couldn't copy the fork command (${copied.reason})`)
-          }} />
-          {/* Written only when pressed, by the session that has the context, through the handoff skill. */}
-          <Button key={`handoff${c.id}`} label="Handoff" onPress={() =>
-            queueSend($, `Use the handoff skill to write a handoff for just open thread ${ref(c)}, so a fresh session can pick it up cold, and copy it to the clipboard.${note ? ` My note on it: ${note}` : ''}`,
-              `a handoff for T${c.id}`, note ? [c.id] : [])} />
-          {!c.file && (
-            <Button key={`promote${c.id}`} label="Promote" onPress={async () => {
-              await $.prompt.fill({ text: `Use the ideas skill to record this thread as an open question in docs/ideas/${slug(c.title)}.md: ${c.title}`, mode: 'insert' })
-              await save($, old => patch(old, c.id, x => ({ ...x, closedAt: old.turn })))
-            }} />
-          )}
-        </Box>
-      </Box>,
     )
   })
 }
