@@ -61,7 +61,7 @@
     },
     {
       "name": "threads",
-      "description": "Keep the open threads of a long chat as cards in a pane: captured from the model's end-of-turn deltas, its open/close tools or /t, expanded from T<n> ids in prompts. Answer or ask on any few cards and send them in one message (with undo), fork a thread into its own session, hand it off, or promote it to docs/ideas. No extra model calls.",
+      "description": "Keep the open threads of a long chat as cards in a pane: captured from the model's end-of-turn deltas, its open/close tools or /t, expanded from T<n> ids in prompts. Answer them one page at a time, with the answer Claude suggested when it raised each, and send the answered ones in one message (with undo), fork a thread into its own session, hand it off, or promote it to docs/ideas. No extra model calls.",
       "version": "0.1.0",
       "author": {
         "name": "Dallan Baker",
