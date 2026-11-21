@@ -61,6 +61,9 @@ function engine(on: On, store: Record<string, unknown> = {}, messages: { role: '
 const answer = (text: string) => ({ answer: text, durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' as const })
 const block = (...lines: string[]) => `Some reply.\n\n\`\`\`threads\n${lines.join('\n')}\n\`\`\`\n`
 
+/** A card's line (a Button while open) or a struck card's Text, by its words. */
+const card = async (ui: any, text: RegExp) => (await ui.find({ type: 'Button', text })) ?? (await ui.find({ type: 'Text', text }))
+
 async function start($: any, cwd = ROOT) {
   await $.session.start({ cwd, surface: 'terminal', isInteractive: true })
 }
@@ -74,11 +77,11 @@ test('deltas: + adds cards with ids, - closes one, a malformed block is ignored'
   await $.turn.complete(answer('```threads\n+ unclosed fence'))
 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /T2/ }))?.text).toContain('Is retry needed on 429?')
-  expect(await ui.find({ type: 'Text', text: /fine line/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /unclosed/ })).toBeUndefined()
+  expect((await card(ui, /T2/))?.text).toContain('Is retry needed on 429?')
+  expect(await card(ui, /fine line/)).toBeUndefined()
+  expect(await card(ui, /unclosed/)).toBeUndefined()
   // T1 closed two turns ago: past its one struck turn, so gone.
-  expect(await ui.find({ type: 'Text', text: /cache key/ })).toBeUndefined()
+  expect(await card(ui, /cache key/)).toBeUndefined()
   await ui.unmount()
 
   // The model reads the open cards beside the next prompt, the prompt itself unchanged.
@@ -93,13 +96,13 @@ test('a card the model closed shows struck for one turn, with undo', async ($, o
   await $.turn.complete(answer(block('- T1')))
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /Alpha question/ }))?.text).toContain('T1')
+    expect((await card(ui, /Alpha question/))?.text).toContain('T1')
     expect(await ui.find({ type: 'Button', key: 'undo1' })).toBeDefined()
     await ui.unmount()
   }
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'undo1' })
-  expect(await ui.find({ type: 'Button', key: 'fork1' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'row1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -121,7 +124,9 @@ test('/t adds a card by hand; /t alone opens the pane', async ($, on) => {
   const opened = await $.command.run({ command: 't', args: '', origin: { kind: 'user' }, presentation: {} } as any)
   expect(opened.text).toBe('Threads pane opened.')
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /ops\/logrotate.conf/ }))?.text).toBe('ops/logrotate.conf')
+  expect(await ui.find({ type: 'Text', text: /ops\/logrotate.conf/ })).toBeUndefined()
+  await ui.press({ key: 'row1' })
+  expect((await ui.find({ type: 'Text', text: /ops\/logrotate.conf/ }))?.text).toContain('ops/logrotate.conf')
   for (const gone of ['here1', 'branch1', 'done1']) expect(await ui.find({ type: 'Button', key: gone })).toBeUndefined()
   await ui.unmount()
 })
@@ -131,9 +136,9 @@ test('the pane shows at most 7 cards, newest first, each with its age in turns',
   await start($)
   for (let i = 1; i <= 9; i++) await $.turn.complete(answer(block(`+ Question ${i}`)))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /Question 9/ }))?.text).toContain('now')
-  expect((await ui.find({ type: 'Text', text: /Question 3/ }))?.text).toContain('6t')
-  expect(await ui.find({ type: 'Text', text: /Question 2/ })).toBeUndefined()
+  expect((await card(ui, /Question 9/))?.text).toContain('now')
+  expect((await card(ui, /Question 3/))?.text).toContain('6t')
+  expect(await card(ui, /Question 2/)).toBeUndefined()
   expect((await ui.find({ type: 'Text', text: /more/ }))?.text).toBe('+2 more')
   await ui.unmount()
 })
@@ -148,7 +153,7 @@ test('the store is keyed by project root', async ($, on) => {
   expect(JSON.stringify(store[`board:${ROOT}`])).toContain('Alpha only')
   expect(seen.status).toBe('1 open')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /Beta only/ })).toBeUndefined()
+  expect(await card(ui, /Beta only/)).toBeUndefined()
   await ui.unmount()
 })
 
@@ -156,7 +161,7 @@ test('a card reloads from the store in a new session of the same project', async
   engine(on, { [`board:${ROOT}`]: { root: ROOT, turn: 2, cards: [{ id: 4, title: 'Kept across sessions', openedAt: 1 }] } })
   await start($)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /Kept across/ }))?.text).toContain('T4')
+  expect((await card(ui, /Kept across/))?.text).toContain('T4')
   await ui.unmount()
 })
 
@@ -182,8 +187,8 @@ test('a chat already under way is briefed beside its first prompt, once', async 
 
   await $.turn.complete(answer(block('+ Should we cache deps?', '+ Is CI on the old runner?')))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /cache deps/ }))?.text).toContain('T1')
-  expect((await ui.find({ type: 'Text', text: /old runner/ }))?.text).toContain('T2')
+  expect((await card(ui, /cache deps/))?.text).toContain('T1')
+  expect((await card(ui, /old runner/))?.text).toContain('T2')
   await ui.unmount()
 })
 
@@ -213,7 +218,7 @@ test('the open and close tools do what the block does, with no permission prompt
   const opened = await $.tool.call({ tool: 'mcp__threads__open', title: 'Do we need a lock here?', file: 'src/lock.ts' } as any)
   expect(opened.text ?? JSON.stringify(opened)).toContain('Opened T1.')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.find({ type: 'Text', text: /lock here/ }))?.text).toContain('now')
+  expect((await card(ui, /lock here/))?.text).toContain('now')
 
   const missing = await $.tool.call({ tool: 'mcp__threads__close', id: 'T9' } as any)
   expect(missing.text ?? JSON.stringify(missing)).toContain('No open thread T9.')
@@ -237,6 +242,8 @@ test('answers typed into a few cards go in one message after the undo window; Se
     await ui.unmount()
   }
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row1' })
+  await ui.press({ key: 'row3' })
   await ui.input({ key: 'ans1', text: 'Postgres', kind: 'change' })
   await ui.input({ key: 'ans3', text: 'Why not keep it?' })
   expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 2 answers')
@@ -257,6 +264,7 @@ test('Undo inside the window sends nothing and keeps the drafts', async ($, on) 
   await start($)
   await $.turn.complete(answer(block('+ Which DB?')))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'row1' })
   await ui.input({ key: 'ans1', text: 'Postgres', kind: 'change' })
   await ui.press({ key: 'send' })
   await ui.press({ key: 'undo-send' })
@@ -271,6 +279,7 @@ test('Fork copies a command that forks this session onto the thread; nothing is 
   await start($)
   await $.turn.complete(answer(block("+ What's the retry policy? | src/retry.ts")))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row1' })
   await ui.input({ key: 'ans1', text: 'try backoff', kind: 'change' })
   await ui.press({ key: 'fork1' })
   expect(seen.copies).toEqual([`claude --resume sess-1 --fork-session 'Pick up open thread T1 (What'\\''s the retry policy?, file src/retry.ts) from where we left it. try backoff'`])
@@ -284,9 +293,35 @@ test('Handoff asks for the handoff only when pressed, through the undo window', 
   await start($)
   await $.turn.complete(answer(block('+ Migrate the queue? | docs/queue.md')))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row1' })
   await ui.press({ key: 'handoff1' })
   expect((await ui.find({ type: 'Text', text: /Sending/ }))?.text).toBe('Sending a handoff for T1…')
   await clock.advance(5_000)
   expect(seen.submits).toEqual(['Use the handoff skill to write a handoff for just open thread T1 (Migrate the queue?, file docs/queue.md), so a fresh session can pick it up cold, and copy it to the clipboard.'])
+  await ui.unmount()
+})
+
+test('cards start as one line; the chevron line expands one, and a typed card shows ✎ when collapsed', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.turn.complete(answer(block('+ First?', '+ Second?')))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Button', key: 'row2' }))?.text).toMatch(/^▸ T2 Second\?/)
+    expect(await ui.find({ type: 'Input', key: 'ans2' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'fork2' })).toBeUndefined()
+    await ui.unmount()
+  }
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'row2' })
+  expect((await ui.find({ type: 'Button', key: 'row2' }))?.text).toMatch(/^▾ T2/)
+  expect(await ui.find({ type: 'Button', key: 'fork2' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'fork1' })).toBeUndefined()
+  await ui.input({ key: 'ans2', text: 'yes', kind: 'change' })
+  await ui.press({ key: 'row2' })
+  expect((await ui.find({ type: 'Button', key: 'row2' }))?.text).toContain('✎')
+  expect(await ui.find({ type: 'Input', key: 'ans2' })).toBeUndefined()
+  // The draft survives collapsing, so Send still counts it.
+  expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 1 answer')
   await ui.unmount()
 })

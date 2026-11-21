@@ -13,6 +13,8 @@ const drafts = atom({ plugin: 'threads', key: 'drafts' } as const, {} as Record<
 // A message waiting out its undo window before it is sent as the person.
 const pending = atom({ plugin: 'threads', key: 'pending' } as const, null as Pending | null)
 const UNDO_MS = 5000
+// Cards shown with their box and buttons; every other card is one line, to browse.
+const expanded = atom({ plugin: 'threads', key: 'expanded' } as const, {} as Record<string, boolean>)
 
 const OPEN_TOOL = 'mcp__threads__open'
 const CLOSE_TOOL = 'mcp__threads__close'
@@ -222,6 +224,8 @@ export const register: Register = on => {
     if (!b) return <Text dimColor>Loading…</Text>
     const { cards, hidden } = visible(b)
     const typed = await read($, drafts)
+    const opened = await read($, expanded)
+    const toggle = (id: number) => update($, expanded, x => ({ ...x, [id]: !x[id] }))
     const waiting = await read($, pending)
     const answered = b.cards.filter(c => isOpen(c) && typed[c.id]?.trim())
     const setDraft = (id: number, text: string) => update($, drafts, d => ({ ...d, [id]: text }))
@@ -231,17 +235,7 @@ export const register: Register = on => {
       queueSend($, `On open threads:\n${answered.map(c => `T${c.id} (${c.title}): ${typed[c.id]!.trim()}`).join('\n')}`,
         `${answered.length} answer${answered.length === 1 ? '' : 's'}`, answered.map(c => c.id))
     return (
-      <Box flexDirection="column">
-        {waiting ? (
-          <Box marginBottom={1} columnGap={2}>
-            <Text>Sending {waiting.what}…</Text>
-            <Button key="undo-send" variant="primary" label="Undo" onPress={() => update($, pending, () => null)} />
-          </Box>
-        ) : answered.length > 0 && (
-          <Box marginBottom={1}>
-            <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
-          </Box>
-        )}
+      <Box flexDirection="column" minHeight={e.props.placement === 'inline' ? undefined : e.props.scroll.bodyRows}>
         {cards.length === 0 && <Text dimColor>No open threads. /t &lt;text&gt; adds one.</Text>}
         {cards.map(c => {
           const age = b.turn - c.openedAt
@@ -253,12 +247,18 @@ export const register: Register = on => {
                 <Button key={`undo${c.id}`} label="undo" onPress={() => save($, old => patch(old, c.id, ({ closedAt, ...rest }) => rest))} />
               </Box>
             )
+          const isOpenHere = opened[c.id] === true
+          // The whole line is the toggle; ✎ marks a card holding an answer not yet sent.
+          const row = (
+            <Button key={`row${c.id}`} plain onPress={() => toggle(c.id)}>
+              {isOpenHere ? '▾' : '▸'} <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}{note ? ' ✎' : ''}</Text>
+            </Button>
+          )
+          if (!isOpenHere) return <Box key={`c${c.id}`}>{row}</Box>
           return (
-            <Box key={`c${c.id}`} flexDirection="column" marginBottom={2}>
-              <Text>
-                <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}</Text>
-              </Text>
-              {c.file && <Text dimColor>{c.file}</Text>}
+            <Box key={`c${c.id}`} flexDirection="column" marginY={1}>
+              {row}
+              {c.file && <Text dimColor>  {c.file}</Text>}
               {/* A bordered box, so the field reads as one to click and type in, not as text. */}
               <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1}>
                 <Input key={`ans${c.id}`} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
@@ -285,6 +285,20 @@ export const register: Register = on => {
           )
         })}
         {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
+        {/* Sending sits in the pane's bottom right corner, out of the list's way. */}
+        <Box flexGrow={1} />
+        <Box justifyContent="flex-end" marginTop={1}>
+          {waiting ? (
+            <Box columnGap={2}>
+              <Text>Sending {waiting.what}…</Text>
+              <Button key="undo-send" variant="primary" label="Undo" onPress={() => update($, pending, () => null)} />
+            </Box>
+          ) : answered.length > 0 && (
+            <Box>
+              <Button key="send" variant="primary" label={`Send ${answered.length} answer${answered.length === 1 ? '' : 's'}`} onPress={send} />
+            </Box>
+          )}
+        </Box>
       </Box>
     )
   })
