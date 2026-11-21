@@ -422,3 +422,18 @@ test('the rail always draws, and fits what shows when bodyRows is more than that
   expect((await focusedUi.find({ type: 'Text', text: /move/ }))?.text).toBe('↑↓ move · ⏎ type · y/n answer')
   await focusedUi.unmount()
 })
+
+test('opening a card low in a short list scrolls it fully into view, box and buttons', async ($, on) => {
+  engine(on)
+  await start($)
+  for (let i = 1; i <= 5; i++) await $.turn.complete(answer(block(`+ Question ${i}`)))
+  const SHORT = { ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 16 } } }
+  const ui = await $.ui.mount({ ...SHORT, surface: 'terminal' })
+  // 14 rows of list: all five rows fit collapsed (10); T1 open needs 11 of its own.
+  expect(await ui.find({ type: 'Text', text: /above/ })).toBeUndefined()
+  await ui.press({ key: 'row1' })
+  expect((await ui.find({ type: 'Input', key: 'ans1' }))?.props.rows).toBe(3)
+  expect((await ui.find({ type: 'Text', text: /above/ }))?.text).toMatch(/↑ \d above/)
+  expect(await ui.find({ type: 'Text', text: /↓ more/ })).toBeUndefined()
+  await ui.unmount()
+})

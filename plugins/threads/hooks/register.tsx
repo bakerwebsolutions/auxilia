@@ -26,7 +26,8 @@ let listRoom: number | null = null
 
 /** Rows a run of cards takes, as the pane draws them (row and rule; an open card's box and buttons). */
 function rowsOf(cards: readonly Card[], opened: Record<string, boolean>): number {
-  return cards.reduce((n, c) => n + (c.closedAt !== undefined ? 1 : !opened[c.id] ? 2 : 9 + (c.file ? 1 : 0)), 0)
+  // An open card: its row, the file, the answer box (3 lines, its border, a row above and below), buttons, rule.
+  return cards.reduce((n, c) => n + (c.closedAt !== undefined ? 1 : !opened[c.id] ? 2 : 11 + (c.file ? 1 : 0)), 0)
 }
 
 /** The first card to show so that card `idx` is in a list of `room` rows, moving as little as possible. */
@@ -285,6 +286,8 @@ export const register: Register = on => {
       const isOpening = !opened[id]
       await update($, expanded, x => ({ ...x, [id]: isOpening }))
       await update($, focused, () => id)
+      // Scroll just enough that the whole open card, box and buttons, shows above the rail.
+      if (isOpening) await update($, first, () => keepInView(cards, { ...opened, [id]: true }, top, cards.findIndex(c => c.id === id), room))
       if (isOpening) await $.ui.focus({ requestId: PANE, key: `ans${id}` }).catch(() => undefined)
     }
     const here = await read($, focused)
@@ -329,7 +332,7 @@ export const register: Register = on => {
           const note = typed[c.id]?.trim()
           if (!isOpen(c))
             return (
-              <Box key={`c${c.id}`}>
+              <Box key={`c${c.id}`} flexShrink={0}>
                 <Text dimColor strikethrough>T{c.id} {c.title} </Text>
                 <Button key={`undo${c.id}`} label="undo" onPress={() => save($, old => patch(old, c.id, ({ closedAt, ...rest }) => rest))} />
               </Box>
@@ -344,18 +347,18 @@ export const register: Register = on => {
           const rule = <Text dimColor>{'─'.repeat(width)}</Text>
           if (!isOpenHere)
             return (
-              <Box key={`c${c.id}`} flexDirection="column">
+              <Box key={`c${c.id}`} flexDirection="column" flexShrink={0}>
                 {row}
                 {rule}
               </Box>
             )
           return (
-            <Box key={`c${c.id}`} flexDirection="column">
+            <Box key={`c${c.id}`} flexDirection="column" flexShrink={0}>
               {row}
               {c.file && <Text dimColor>  {c.file}</Text>}
               {/* A bordered box, so the field reads as one to click and type in, not as text. */}
-              <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1}>
-                <Input key={`ans${c.id}`} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
+              <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1} flexShrink={0}>
+                <Input key={`ans${c.id}`} rows={3} placeholder="Answer, or ask about it…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
               </Box>
               <Box columnGap={2}>
                 {/* Peel it off: a new session forked from this one, opening on the thread. Nothing runs here. */}
