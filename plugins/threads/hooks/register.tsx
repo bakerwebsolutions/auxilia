@@ -236,13 +236,16 @@ export const register: Register = on => {
               </Box>
             )
           return (
-            <Box key={`c${c.id}`} flexDirection="column" marginBottom={1}>
+            <Box key={`c${c.id}`} flexDirection="column" marginBottom={2}>
               <Text>
                 <Text bold>T{c.id}</Text> {c.title} <Text dimColor>{age <= 0 ? 'now' : `${age}t`}{done ? ' · result ready' : c.branch ? ' · branch running' : ''}</Text>
               </Text>
               {c.file && <Text dimColor>{c.file}</Text>}
-              <Input key={`ans${c.id}`} placeholder="Answer…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
-              <Box>
+              {/* A bordered box, so the field reads as one to click and type in, not as text. */}
+              <Box borderStyle="round" borderDimColor={!typed[c.id]} paddingX={1} marginY={1}>
+                <Input key={`ans${c.id}`} placeholder="Type an answer…" value={typed[c.id] ?? ''} onInput={v => setDraft(c.id, v)} onSubmit={v => setDraft(c.id, v)} />
+              </Box>
+              <Box columnGap={2}>
                 <Button key={`here${c.id}`} label="Here" onPress={() => fill(label(c))} />
                 {!c.file && (
                   <Button key={`promote${c.id}`} label="Promote" onPress={async () => {
