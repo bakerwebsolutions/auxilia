@@ -357,3 +357,31 @@ test('y and n answer the current row and step to the next; a separator follows e
   expect((await ui.find({ type: 'Button', key: 'send' }))?.text).toBe('Send 2 answers')
   await ui.unmount()
 })
+
+test('Up and Down step between rows instead of scrolling; the wheel still scrolls', async ($, on) => {
+  engine(on)
+  let scrolled = 0
+  on('ui.scroll', () => {
+    scrolled += 1
+    return {}
+  })
+  await start($)
+  await $.turn.complete(answer(block('+ First?', '+ Second?', '+ Third?')))
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const key = (by: number, pointer?: object) =>
+    $.ui.scroll({ component: 'Pane', requestId: 'threads', by, offset: 0, bodyRows: 40, contentRows: 60, origin: { kind: 'person' }, ...(pointer ? { pointer } : {}) } as any)
+  // Newest first: T3, T2, T1. Down from nothing lands on the first row.
+  await key(1)
+  expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T3')
+  await key(1)
+  await key(1)
+  await key(1)
+  expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T1')
+  await key(-1)
+  expect((await ui.find({ type: 'Button', key: 'no' }))?.text).toBe('no T2')
+  expect(scrolled).toBe(0)
+  await key(1, { row: 3, column: 4 })
+  await key(40)
+  expect(scrolled).toBe(2)
+  await ui.unmount()
+})

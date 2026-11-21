@@ -228,6 +228,20 @@ export const register: Register = on => {
     return r
   })
 
+  // A docked pane's arrows scroll it. Up and Down instead step between rows, as in a list;
+  // the wheel (it carries a pointer) and the page keys (more than a row) still scroll.
+  on('ui.scroll', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (e.origin.kind !== 'person' || e.pointer || Math.abs(e.by) !== 1) return next(e)
+    const b = await read($, board)
+    const rows = b ? visible(b).cards.filter(isOpen).map(c => c.id) : []
+    if (rows.length === 0) return next(e)
+    const at = rows.indexOf((await read($, focused)) ?? -1)
+    const to = rows[at === -1 ? 0 : Math.min(rows.length - 1, Math.max(0, at + e.by))]!
+    await update($, focused, () => to)
+    await $.ui.focus({ requestId: PANE, key: `row${to}` }).catch(() => undefined)
+    return {}
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Input } = $.ui.resolve(e)
     const b = await read($, board)
