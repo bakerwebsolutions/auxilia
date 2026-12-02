@@ -15,6 +15,9 @@ in [`../research.md`](../research.md) and add the entry here.
 | Entry | Use when the section has to… | Researched | Refresh |
 |---|---|---|---|
 | [group-of-companies](group-of-companies.md) | explain two or more related companies (a parent and its brands, sister companies) so a customer knows who to call | 2026-12-01 | 2027-12 |
+| [local-builder-hero](local-builder-hero.md) | open a local contractor's or trade's homepage: H1, the line under it, the first screen | 2026-12-02 | 2027-12 |
+| [service-page-building-type](service-page-building-type.md) | sell one kind of building or job (barndominiums, horse barns, garages, remodels) to a local buyer | 2026-12-02 | 2027-12 |
+| [service-area-page](service-area-page.md) | serve readers in one town or region without being a swapped-name doorway page | 2026-12-02 | 2027-12 |
 
 ## Entry format
 
