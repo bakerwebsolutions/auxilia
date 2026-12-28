@@ -1,0 +1,11 @@
+{
+  "name": "scratch",
+  "description": "One temp folder per session, on disk instead of in-memory /tmp, and a cleaner that can only empty that folder: it takes no path, so a session can tidy up without being allowed any broad delete command.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Dallan Baker",
+    "email": "dallan@bakerwebsolutions.com"
+  },
+  "homepage": "https://github.com/bakerwebsolutions/auxilia/tree/master/plugins/scratch",
+  "license": "MIT"
+}

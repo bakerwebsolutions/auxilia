@@ -1,0 +1,317 @@
+#!/usr/bin/env -S python3 -I
+"""scratch: one temp folder per Claude session, and a cleaner that can only empty that one.
+
+  scratch            this session's folder, what is in it, and what a clean would keep
+  scratch clean      delete what is in it
+  scratch clean X    delete only the entry named X in it (a name, never a path)
+  scratch all        every session's folder and its size (reads only)
+
+There is no way to pass a path. Four things have to hold before anything is deleted:
+  1. it is directly inside ~/.cache/claude-scratch/<session>, which this script made;
+  2. that session is this script's own parent process, or (the sweep) is no longer running;
+  3. no running process has it open, and nothing is mounted in it;
+  4. it holds no git work that exists nowhere else, unless it was named.
+Links are removed as links; what they point to is never touched.
+"""
+import json, os, pwd, re, shutil, stat, subprocess, sys, time
+
+ROOT = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".cache", "claude-scratch")  # Not $HOME, which a command can set.
+OWNER = ".owner"
+SWEEP_AFTER = 24 * 3600  # A dead session may be resumed, so its files stay for a day.
+
+
+def die(why):
+    sys.exit(f"scratch: {why}")
+
+
+def proc_start(pid):
+    """When the process started, so a reused pid isn't taken for it. None if it isn't running."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def ancestors():
+    pid, out = os.getpid(), []
+    while pid > 1:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+        out.append(pid)
+    return out
+
+
+def claude_pid():
+    """The nearest parent that is Claude Code."""
+    for pid in ancestors():
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if "/claude/" in exe or os.path.basename(exe) == "claude":
+            return pid
+    return None
+
+
+def real_dir(path):
+    try:
+        s = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid()
+
+
+def folder(session):
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f-]{27}", session or ""):
+        die("no Claude session here")
+    return os.path.join(ROOT, session.replace("-", "")[:16])  # Short: a socket's path has to fit in 108 characters.
+
+
+def owner(path):
+    try:
+        with open(os.path.join(path, OWNER)) as f:
+            d = json.load(f)
+        return int(d["pid"]), str(d["start"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def running(path):
+    o = owner(path)
+    return bool(o) and proc_start(o[0]) == o[1]
+
+
+def mine(path):
+    return real_dir(ROOT) and real_dir(path) and running(path) and owner(path)[0] in ancestors()
+
+
+def in_use(path):
+    """The first running process with a file or its working folder in there, or that names it on its command line."""
+    inside = lambda p: p == path or p.startswith(path + "/")
+    skip = {os.getpid(), *ancestors()}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if int(pid) in skip:
+            continue
+        links = [f"/proc/{pid}/cwd", f"/proc/{pid}/exe"]
+        try:
+            links += [f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd")]
+        except OSError:
+            pass
+        for link in links:
+            try:
+                if inside(os.readlink(link)):
+                    return pid
+            except OSError:
+                pass
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if re.search(re.escape(os.fsencode(path)) + rb"(/|\0|\s|$)", f.read()):
+                    return pid
+        except OSError:
+            pass
+    return None
+
+
+def mounted(path):
+    with open("/proc/self/mountinfo") as f:
+        points = [re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), line.split()[4]) for line in f]
+    return any(p == path or p.startswith(path + "/") for p in points)
+
+
+def git_work(path):
+    """A repo in there (up to three folders down) whose changes or commits are nowhere else."""
+    for here, dirs, files in os.walk(path):
+        if ".git" in dirs or ".git" in files:
+            git = ["git", "-C", here, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+            for args in (["status", "--porcelain"], ["log", "--oneline", "-1", "HEAD", "--branches", "--not", "--remotes"]):
+                try:
+                    r = subprocess.run(git + args, capture_output=True, text=True, timeout=20)
+                except (OSError, subprocess.TimeoutExpired):
+                    return here
+                if r.stdout.strip():
+                    return here
+        if here[len(path):].count("/") >= 3:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if d != ".git"]
+    return None
+
+
+def why_keep(path, named=False):
+    if mounted(path):
+        return "something is mounted in it"
+    pid = in_use(path)
+    if pid:
+        return f"process {pid} is using it"
+    if not named and os.path.isdir(path) and not os.path.islink(path):
+        repo = git_work(path)
+        if repo:
+            return f"git work that is nowhere else: {repo} (name it to delete it anyway)"
+    return None
+
+
+def size(path):
+    total, seen = 0, set()
+    for here, _, files in os.walk(path):
+        for n in files:
+            try:
+                s = os.lstat(os.path.join(here, n))
+            except OSError:
+                continue
+            if (s.st_dev, s.st_ino) not in seen:
+                seen.add((s.st_dev, s.st_ino))
+                total += s.st_blocks * 512
+    if not total and not os.path.isdir(path):
+        total = os.lstat(path).st_blocks * 512
+    return total
+
+
+def human(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+
+
+def entries(path):
+    return sorted(n for n in os.listdir(path) if n != OWNER)
+
+
+def remove(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+
+    def read_only(fn, p, _):  # A package cache's folders can be read-only. Only folders in this tree are opened up.
+        for d in (os.path.dirname(p), p):
+            if (d == path or d.startswith(path + "/")) and real_dir(d):
+                os.chmod(d, 0o700)
+        if real_dir(p):
+            shutil.rmtree(p)
+        elif os.path.lexists(p):
+            os.unlink(p)
+
+    shutil.rmtree(path, onerror=read_only)
+
+
+def empty(path, only=None):
+    """Deletes what may be deleted. Returns (bytes freed, [(name, why it was kept)])."""
+    freed, kept = 0, []
+    for n in [only] if only else entries(path):
+        p = os.path.join(path, n)
+        why = why_keep(p, named=bool(only))
+        if why:
+            kept.append((n, why))
+            continue
+        b = size(p)
+        try:
+            remove(p)
+            freed += b
+        except OSError as e:
+            kept.append((n, f"couldn't delete it: {e.strerror}"))
+    return freed, kept
+
+
+def drop_if_empty(path):
+    if not entries(path):
+        try:
+            os.unlink(os.path.join(path, OWNER))
+        except FileNotFoundError:
+            pass
+        os.rmdir(path)
+
+
+def newest(path):
+    t = os.lstat(path).st_mtime
+    for here, dirs, files in os.walk(path):
+        for n in dirs + files:
+            try:
+                t = max(t, os.lstat(os.path.join(here, n)).st_mtime)
+            except OSError:
+                pass
+    return t
+
+
+def sweep():
+    for n in os.listdir(ROOT):
+        p = os.path.join(ROOT, n)
+        if re.fullmatch(r"[0-9a-f]{16}", n) and real_dir(p) and not running(p) and time.time() - newest(p) > SWEEP_AFTER:
+            try:
+                empty(p)
+                drop_if_empty(p)
+            except OSError:
+                pass
+
+
+def hook_start():
+    session = json.load(sys.stdin).get("session_id")
+    path, pid = folder(session), claude_pid()
+    if not pid:
+        return
+    os.makedirs(ROOT, 0o700, exist_ok=True)
+    if not real_dir(ROOT):
+        die(f"{ROOT} isn't a plain folder")
+    if not os.path.lexists(path):
+        os.mkdir(path, 0o700)
+    if not real_dir(path):
+        die(f"{path} isn't a plain folder")
+    with open(os.path.join(path, OWNER), "w") as f:
+        json.dump({"pid": pid, "start": proc_start(pid), "session": session}, f)
+    env = os.environ.get("CLAUDE_ENV_FILE")
+    if env:
+        with open(env, "a") as f:
+            f.write(f"export TMPDIR='{path}'\n")
+    print(f"Temp files: TMPDIR is this session's own folder, {path} (on disk; /tmp is in memory and other sessions share it). "
+          "Put captures, logs, test copies and build trees there and not in /tmp. When a piece of work is done, run `scratch clean`: "
+          "it deletes only what is in that folder. It takes no path. Files outside it that you want gone are for the user to delete.")
+    sys.stdout.flush()
+    if os.fork() == 0:  # The sweep mustn't hold up the session's start.
+        os.setsid()
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        sweep()
+        os._exit(0)
+
+
+def hook_end():
+    path = folder(json.load(sys.stdin).get("session_id"))
+    if mine(path):
+        empty(path)
+        drop_if_empty(path)
+
+
+def main(args):
+    if args == ["hook-start"]:
+        return hook_start()
+    if args == ["hook-end"]:
+        return hook_end()
+    if args == ["all"]:
+        for n in sorted(os.listdir(ROOT)) if os.path.isdir(ROOT) else []:
+            p = os.path.join(ROOT, n)
+            if real_dir(p):
+                print(f"{human(size(p)):>10}  {'running' if running(p) else 'ended  '}  {p}")
+        return
+    if args and (args[0] != "clean" or len(args) > 2):
+        die("usage: scratch | scratch clean [name] | scratch all")
+    path = folder(os.environ.get("CLAUDE_CODE_SESSION_ID"))
+    if not mine(path):
+        die("this session has no scratch folder of its own (it's made when a session starts)")
+    if not args:
+        print(path)
+        for n in entries(path):
+            p = os.path.join(path, n)
+            why = why_keep(p)
+            print(f"{human(size(p)):>10}  {n}" + (f"  [kept: {why}]" if why else ""))
+        return
+    only = args[1] if len(args) == 2 else None
+    if only is not None and (only in ("", ".", "..", OWNER) or "/" in only or not os.path.lexists(os.path.join(path, only))):
+        die("give the name of something directly in the folder, not a path")
+    freed, kept = empty(path, only)
+    print(f"freed {human(freed)} in {path}")
+    for n, why in kept:
+        print(f"  kept {n}: {why}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
